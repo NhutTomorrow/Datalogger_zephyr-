@@ -58,6 +58,8 @@ typedef struct {
     struct k_work_delayable     sample_work;    /**< Worker định thời của Zephyr */
     struct channel_manager     *parent_mgr;     /**< Con trỏ trỏ về Manager cha */
     uint32_t                    last_sample_ms; /**< Timestamp lần lấy mẫu gần nhất */
+    uint32_t                    alarm_violation_start_ms; /**< Timestamp bắt đầu vượt ngưỡng để lọc debounce */
+    bool                        alarm_active;   /**< Trạng thái cảnh báo hiện tại (sau Hysteresis) */
 } channel_runtime_t;
 
 /* ========================================================================= */
@@ -74,6 +76,11 @@ typedef struct channel_manager {
     bool                    is_dirty;                    /**< Đánh dấu RAM khác Flash */
     struct k_work_delayable deferred_save_work;          /**< Timer 10s hoãn ghi Flash */
     fault_manager_t        *fault_mgr;                   /**< Fault Manager toàn trạm */
+    char                    system_pin[8];               /**< Mã PIN bảo vệ (mặc định "1234") */
+    cloud_config_t          cloud_cfg;                   /**< Cấu hình Cloud & Uplink đồng bộ sang ESP32 */
+    uint16_t                alarm_debounce_s;            /**< Thời gian chống dội cảnh báo toàn trạm (giây) */
+    uint16_t                screensaver_timeout_s;       /**< Thời gian tắt đèn nền LCD (giây, 0 = Always ON) */
+    bool                    save_lock;                   /**< Khóa không cho deferred_save_work ghi Flash khi đang ở trong Menu */
 } channel_manager_t;
 
 /* ========================================================================= */
@@ -134,6 +141,52 @@ void channel_manager_check_health(channel_manager_t *mgr);
 void channel_manager_inject_fault(channel_manager_t *mgr, uint8_t channel_id, uint16_t fault_code, bool enable);
 
 int channel_manager_factory_reset(channel_manager_t *mgr);
+
+/**
+ * @brief Lấy mã PIN hệ thống hiện tại.
+ */
+int channel_manager_get_pin(channel_manager_t *mgr, char *out_pin, size_t max_len);
+
+/**
+ * @brief Cập nhật mã PIN hệ thống mới và commit vào Flash.
+ */
+int channel_manager_set_pin(channel_manager_t *mgr, const char *new_pin);
+
+/**
+ * @brief Đọc cấu hình Cloud & Uplink hiện tại.
+ */
+int channel_manager_get_cloud_config(channel_manager_t *mgr, cloud_config_t *out_cfg);
+
+/**
+ * @brief Cập nhật cấu hình Cloud & Uplink và commit vào Flash.
+ */
+int channel_manager_set_cloud_config(channel_manager_t *mgr, const cloud_config_t *in_cfg);
+
+/**
+ * @brief Đọc và cài đặt thời gian chống dội cảnh báo toàn trạm (giây).
+ */
+int channel_manager_get_alarm_debounce(channel_manager_t *mgr, uint16_t *out_debounce_s);
+int channel_manager_set_alarm_debounce(channel_manager_t *mgr, uint16_t in_debounce_s);
+
+/**
+ * @brief Đọc và cài đặt thời gian chờ tắt đèn nền màn hình (giây).
+ */
+int channel_manager_get_screensaver_timeout(channel_manager_t *mgr, uint16_t *out_timeout_s);
+int channel_manager_set_screensaver_timeout(channel_manager_t *mgr, uint16_t in_timeout_s);
+
+/**
+ * @brief Khóa hoặc mở khóa cơ chế tự động ghi hoãn Flash (Deferred Save 10s).
+ * @param mgr Con trỏ channel_manager_t
+ * @param lock true: Khóa không cho ghi Flash (dùng khi đang mở Menu); false: Cho phép ghi bình thường
+ */
+void channel_manager_set_save_lock(channel_manager_t *mgr, bool lock);
+
+/**
+ * @brief Khôi phục toàn bộ cấu hình 18 kênh, PIN, Cloud, Debounce từ Flash Sector 11 (Rollback).
+ * @param mgr Con trỏ channel_manager_t
+ * @return 0 nếu thành công, mã lỗi âm nếu thất bại
+ */
+int channel_manager_restore_from_flash(channel_manager_t *mgr);
 
 #ifdef __cplusplus
 }

@@ -6,14 +6,15 @@
       "layer": "Application (FSM)",
       "color": "#f59e0b",
       "layer_rank": 3,
-      "loc": 1481,
+      "loc": 1638,
       "local_incs": [
         "app_fsm.h",
         "bsp_lcd.h",
         "bsp_uart.h",
         "bsp_button.h",
         "bsp_dout.h",
-        "channel_hw_caps.h"
+        "channel_hw_caps.h",
+        "keypad_multitap.h"
       ],
       "sys_incs": [
         "string.h",
@@ -37,7 +38,8 @@
         "bsp_uart.h",
         "bsp_button.h",
         "bsp_dout.h",
-        "channel_hw_caps.h"
+        "channel_hw_caps.h",
+        "keypad_multitap.h"
       ]
     },
     {
@@ -46,7 +48,7 @@
       "layer": "Application (FSM)",
       "color": "#f59e0b",
       "layer_rank": 3,
-      "loc": 170,
+      "loc": 175,
       "local_incs": [
         "channel_manager.h",
         "fault_manager.h",
@@ -726,7 +728,7 @@
       "layer": "Services (Middleware)",
       "color": "#3b82f6",
       "layer_rank": 2,
-      "loc": 780,
+      "loc": 853,
       "local_incs": [
         "channel_manager.h",
         "channel_hw_caps.h",
@@ -739,7 +741,7 @@
         "zephyr/drivers/flash.h",
         "zephyr/storage/flash_map.h"
       ],
-      "func_count": 14,
+      "func_count": 16,
       "funcs": [
         "channel_manager_init",
         "channel_manager_configure",
@@ -768,7 +770,7 @@
       "layer": "Services (Middleware)",
       "color": "#3b82f6",
       "layer_rank": 2,
-      "loc": 142,
+      "loc": 153,
       "local_incs": [
         "channel_config.h",
         "channel_driver_ops.h",
@@ -830,7 +832,7 @@
       "layer": "Services (Middleware)",
       "color": "#3b82f6",
       "layer_rank": 2,
-      "loc": 397,
+      "loc": 422,
       "local_incs": [
         "channel_config.h"
       ],
@@ -1044,6 +1046,7 @@
       "funcs": [],
       "role": "Cấu hình bàn phím 4x4, timeout commit ký tự và callback nhận phím.",
       "in_edges": [
+        "app_fsm.c",
         "app_fsm.h",
         "keypad_multitap.c"
       ],
@@ -1081,6 +1084,11 @@
     {
       "source": "app_fsm.c",
       "target": "channel_hw_caps.h",
+      "is_violation": false
+    },
+    {
+      "source": "app_fsm.c",
+      "target": "keypad_multitap.h",
       "is_violation": false
     },
     {
@@ -1345,7 +1353,7 @@
     }
   ],
   "violations": [],
-  "total_loc": 8139,
+  "total_loc": 8410,
   "layer_stats": {
     "Core / Entry": {
       "files": 1,
@@ -1353,11 +1361,11 @@
     },
     "Application (FSM)": {
       "files": 2,
-      "loc": 1651
+      "loc": 1813
     },
     "Services (Middleware)": {
       "files": 15,
-      "loc": 3242
+      "loc": 3351
     },
     "BSP (Drivers)": {
       "files": 16,

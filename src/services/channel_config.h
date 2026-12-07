@@ -28,7 +28,7 @@ typedef enum {
 /* ========================================================================= */
 
 #define CHANNEL_MAX_COUNT          18          /**< Tổng số cổng vật lý của trạm */
-#define CHANNEL_CONFIG_MAGIC       0x55AA1234  /**< Magic nhận diện phân vùng NVS hợp lệ */
+#define CHANNEL_CONFIG_MAGIC       0x55AA2001  /**< Magic nhận diện phân vùng Flash v2.0 (1024B Fixed Slot) */
 #define CHANNEL_NAME_MAX_LEN       16          /**< Độ dài tối đa nhãn kênh (kể cả '\0') */
 
 /* ========================================================================= */
@@ -188,6 +188,26 @@ typedef struct {
     uint32_t config_version; /**< Bộ đếm phiên bản tăng dần cho Boot-Sync */
     uint32_t crc32;          /**< Mã kiểm tra toàn vẹn mảng cấu hình */
 } config_table_header_t;
+
+/**
+ * @brief Giao thức Uplink truyền dữ liệu lên Cloud.
+ */
+typedef enum {
+    CLOUD_PROTO_MQTT      = 0,
+    CLOUD_PROTO_HTTP      = 1,
+    CLOUD_PROTO_WEBSOCKET = 2
+} cloud_protocol_t;
+
+/**
+ * @brief Cấu hình kết nối Cloud & Uplink đồng bộ sang ESP32 (Đúng 40 bytes).
+ */
+typedef struct {
+    uint8_t  protocol;          /**< cloud_protocol_t (MQTT / HTTP / WS) */
+    char     broker_host[32];   /**< Domain hoặc IPv4 (vd: "broker.emqx.io", "192.168.1.100") */
+    uint16_t broker_port;       /**< Port kết nối (vd: 1883) */
+    uint16_t uplink_interval_s; /**< Chu kỳ đẩy dữ liệu lên server (giây) */
+    uint8_t  reserved[3];       /**< Đệm căn gióng 40 bytes (chia hết cho 8) */
+} cloud_config_t;
 
 #pragma pack(pop)
 

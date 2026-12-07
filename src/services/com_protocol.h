@@ -78,6 +78,14 @@ typedef enum
     COMM_CMD_GET_DYNAMIC_TELEMETRY  = 0x1A, /**< ESP32 -> STM32: Yêu cầu Telemetry động (tất cả kênh active) */
     COMM_CMD_RESP_DYNAMIC_TELEMETRY = 0x9A, /**< STM32 -> ESP32: Trả Telemetry động (comm_payload_dynamic_telemetry_t) */
 
+    /* Nhóm bảo mật và đổi mã PIN từ xa (App / Voice Assistant 0x20, 0xA0) */
+    COMM_CMD_SET_PIN                = 0x20, /**< App/Voice/ESP32 -> STM32: Đổi mã PIN hệ thống */
+    COMM_CMD_RESP_SET_PIN           = 0xA0, /**< STM32 -> App/Voice: Phản hồi kết quả đổi PIN */
+
+    /* Nhóm cấu hình Cloud & Uplink đồng bộ sang ESP32 (0x21, 0xA1) */
+    COMM_CMD_SET_CLOUD_CONFIG       = 0x21, /**< STM32 -> ESP32: Cài đặt Cloud Uplink */
+    COMM_CMD_RESP_CLOUD_CONFIG      = 0xA1, /**< ESP32 -> STM32: Phản hồi cấu hình Cloud */
+
     /* Nhóm phản hồi trạng thái chung */
     COMM_CMD_ACK                = 0x80, /**< Phản hồi thực thi lệnh thành công */
     COMM_CMD_NACK               = 0xFF  /**< Phản hồi từ chối hoặc lỗi thực thi */
@@ -108,7 +116,9 @@ typedef enum {
     COMM_ERR_CHANNEL_NOT_FOUND  = 0x13, /**< Channel ID ngoài dải 1..18 */
     COMM_ERR_STORAGE_FAIL       = 0x14, /**< NVS Flash lỗi hoặc không thể ghi */
     COMM_ERR_REJECTED           = 0x15, /**< Người dùng từ chối đề xuất cấu hình trên phím bấm */
-    COMM_ERR_TIMEOUT            = 0x16  /**< Hết thời gian chờ người dùng xác nhận đề xuất */
+    COMM_ERR_TIMEOUT            = 0x16, /**< Hết thời gian chờ người dùng xác nhận đề xuất */
+    COMM_ERR_AUTH_FAIL          = 0x17, /**< Sai mã PIN xác thực hiện tại */
+    COMM_ERR_INVALID_PIN_FORMAT = 0x18  /**< Mã PIN mới không đúng định dạng (phải là 4-6 số) */
 } comm_err_t;
 
 /* ========================================================================= */
@@ -303,6 +313,42 @@ typedef struct
     uint8_t  active_channel_count;                  /**< Số lượng kênh đi kèm trong payload (N) */
     comm_channel_entry_t channels[CHANNEL_MAX_COUNT]; /**< Danh sách dữ liệu các kênh */
 } comm_payload_dynamic_telemetry_t;
+
+/**
+ * @brief Payload Đổi mã PIN từ xa qua App / Voice Assistant (COMM_CMD_SET_PIN - 0x20)
+ */
+typedef struct
+{
+    char    current_pin[8]; /**< Mã PIN hiện tại để xác thực */
+    char    new_pin[8];     /**< Mã PIN mới (4-6 ký tự số) */
+    uint8_t source;         /**< 0: Mobile App, 1: Voice Assistant / Edge AI, 2: Cloud Web */
+} comm_payload_set_pin_t;
+
+/**
+ * @brief Payload Phản hồi kết quả đổi mã PIN (COMM_CMD_RESP_SET_PIN - 0xA0)
+ */
+typedef struct
+{
+    uint8_t status;         /**< comm_err_t: COMM_ERR_OK, COMM_ERR_AUTH_FAIL, COMM_ERR_INVALID_PARAM */
+    char    message[24];    /**< Thông báo chi tiết (vd: "PIN UPDATED OK") */
+} comm_payload_set_pin_resp_t;
+
+/**
+ * @brief Payload Đồng bộ Cấu hình Cloud & Uplink sang ESP32 (COMM_CMD_SET_CLOUD_CONFIG - 0x21)
+ */
+typedef struct
+{
+    cloud_config_t config; /**< Cấu hình Cloud 40 bytes */
+} comm_payload_cloud_config_t;
+
+/**
+ * @brief Payload Phản hồi kết quả cấu hình Cloud (COMM_CMD_RESP_CLOUD_CONFIG - 0xA1)
+ */
+typedef struct
+{
+    uint8_t status;      /**< comm_err_t: COMM_ERR_OK, COMM_ERR_STORAGE_FAIL... */
+    char    message[24]; /**< Thông báo chi tiết (vd: "CLOUD CONFIG SYNCED") */
+} comm_payload_cloud_config_resp_t;
 
 #pragma pack(pop)
 

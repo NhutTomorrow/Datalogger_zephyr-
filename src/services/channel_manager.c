@@ -21,16 +21,20 @@ LOG_MODULE_REGISTER(channel_mgr, LOG_LEVEL_INF);
 
 #pragma pack(push, 1)
 /**
- * @brief Bản ghi lưu trữ toàn bộ cấu hình 18 kênh (1 Slot trong Flash).
+ * @brief Bản ghi lưu trữ toàn bộ cấu hình 18 kênh, mã PIN, Cloud Uplink và cài đặt trạm (1 Slot trong Flash).
  */
 typedef struct {
     config_table_header_t header;                            /**< 12 bytes */
     ChannelConfig_t        channels[CHANNEL_MAX_COUNT];       /**< 18 * 32 = 576 bytes */
-    uint8_t                padding[4];                        /**< Căn gióng 8-byte: 588 + 4 = 592 bytes */
+    char                   system_pin[8];                     /**< 8 bytes mã PIN ("1234\0") */
+    cloud_config_t         cloud_cfg;                         /**< 40 bytes cấu hình Cloud & Uplink */
+    uint16_t               alarm_debounce_s;                  /**< 2 bytes thời gian chống dội cảnh báo */
+    uint16_t               screensaver_timeout_s;             /**< 2 bytes thời gian tắt đèn nền LCD */
+    /* Tổng: 12 + 576 + 8 + 40 + 2 + 2 = 640 bytes (chia hết cho 8) */
 } flash_config_record_t;
 #pragma pack(pop)
 
-#define FLASH_SLOT_SIZE             sizeof(flash_config_record_t)
+#define FLASH_SLOT_SIZE            1024
 
 /* Forward declarations */
 static void channel_sample_work_handler(struct k_work *work);
@@ -46,9 +50,8 @@ static void channel_deferred_save_handler(struct k_work *work);
  * @param length Số lượng byte dữ liệu
  * @return Giá trị checksum 32-bit CRC32
  */
-static uint32_t calc_crc32(const uint8_t *data, size_t length)
+static uint32_t calc_crc32_update(uint32_t crc, const uint8_t *data, size_t length)
 {
-    uint32_t crc = 0xFFFFFFFF;
     for (size_t i = 0; i < length; i++) {
         crc ^= data[i];
         for (uint8_t j = 0; j < 8; j++) {
@@ -59,6 +62,24 @@ static uint32_t calc_crc32(const uint8_t *data, size_t length)
             }
         }
     }
+    return crc;
+}
+
+
+/**
+ * @brief Tính CRC32 cho cấu hình 18 kênh, mã PIN, Cloud Config và cài đặt trạm mà không cần cấp phát buffer trên Stack.
+ */
+static uint32_t calc_record_crc32(const ChannelConfig_t *channels, size_t num_channels,
+                                 const char *pin, size_t pin_len,
+                                 const cloud_config_t *cloud_cfg,
+                                 uint16_t alarm_debounce_s,
+                                 uint16_t screensaver_timeout_s)
+{
+    uint32_t crc = calc_crc32_update(0xFFFFFFFF, (const uint8_t *)channels, num_channels * sizeof(ChannelConfig_t));
+    crc = calc_crc32_update(crc, (const uint8_t *)pin, pin_len);
+    crc = calc_crc32_update(crc, (const uint8_t *)cloud_cfg, sizeof(cloud_config_t));
+    crc = calc_crc32_update(crc, (const uint8_t *)&alarm_debounce_s, sizeof(alarm_debounce_s));
+    crc = calc_crc32_update(crc, (const uint8_t *)&screensaver_timeout_s, sizeof(screensaver_timeout_s));
     return ~crc;
 }
 
@@ -100,6 +121,54 @@ static void channel_sample_work_handler(struct k_work *work)
             ch->last_value = (raw_val * ch->config.calib.adc.scale_a) + ch->config.calib.adc.offset_b;
         } else {
             ch->last_value = raw_val;
+        }
+
+        /* Bộ lọc cảnh báo 2 lớp: Chống dội biên độ (Hysteresis) & Chống dội thời gian (Debounce) */
+        float val = ch->last_value;
+        float high = ch->config.alarm_high;
+        float low = ch->config.alarm_low;
+        float hyst = ch->config.alarm_hysteresis;
+        if (hyst < 0.0f) hyst = 0.0f;
+
+        bool in_alarm_zone = false;
+        uint16_t current_alarm_fault = FAULT_NONE;
+
+        if (high > low) {
+            if (!ch->alarm_active) {
+                if (val >= high) {
+                    in_alarm_zone = true;
+                    current_alarm_fault = FAULT_SENSOR_DATA_OUT_OF_BOUNDS;
+                } else if (low != 0.0f && val <= low) {
+                    in_alarm_zone = true;
+                    current_alarm_fault = FAULT_SENSOR_DATA_OUT_OF_BOUNDS;
+                }
+            } else {
+                /* Đang ở trạng thái báo động -> Chỉ giải trừ khi hạ dưới (High - Hysteresis) và trên (Low + Hysteresis) */
+                if (val > (high - hyst) || (low != 0.0f && val < (low + hyst))) {
+                    in_alarm_zone = true;
+                }
+            }
+        }
+
+        uint32_t now_ms = k_uptime_get_32();
+        uint32_t debounce_ms = (uint32_t)mgr->alarm_debounce_s * 1000;
+        if (debounce_ms == 0) debounce_ms = 500;
+
+        if (in_alarm_zone) {
+            if (ch->alarm_violation_start_ms == 0) {
+                ch->alarm_violation_start_ms = now_ms;
+            } else if (now_ms - ch->alarm_violation_start_ms >= debounce_ms) {
+                ch->alarm_active = true;
+                if (current_alarm_fault != FAULT_NONE) {
+                    ch->fault_code = current_alarm_fault;
+                    if (mgr->fault_mgr != NULL) {
+                        fault_manager_set(mgr->fault_mgr, current_alarm_fault);
+                    }
+                }
+            }
+        } else {
+            ch->alarm_violation_start_ms = 0;
+            ch->alarm_active = false;
         }
     } else {
         ch->is_valid = false;
@@ -167,9 +236,14 @@ static int channel_manager_save_internal(channel_manager_t *mgr)
     for (uint8_t i = 0; i < CHANNEL_MAX_COUNT; i++) {
         record.channels[i] = mgr->channels[i].config;
     }
+    strncpy(record.system_pin, (mgr->system_pin[0] != '\0') ? mgr->system_pin : "1234", sizeof(record.system_pin) - 1);
+    record.cloud_cfg = mgr->cloud_cfg;
+    record.alarm_debounce_s = mgr->alarm_debounce_s;
+    record.screensaver_timeout_s = mgr->screensaver_timeout_s;
 
     mgr->header.magic_number = CHANNEL_CONFIG_MAGIC;
-    mgr->header.crc32 = calc_crc32((const uint8_t *)record.channels, sizeof(record.channels));
+    mgr->header.crc32 = calc_record_crc32(record.channels, CHANNEL_MAX_COUNT, record.system_pin, sizeof(record.system_pin),
+                                          &record.cloud_cfg, record.alarm_debounce_s, record.screensaver_timeout_s);
     record.header = mgr->header;
 
     /* Ghi tịnh tiến vào slot trống hiện tại mà KHÔNG CẦN XÓA SECTOR */
@@ -197,7 +271,7 @@ static void channel_deferred_save_handler(struct k_work *work)
 
     k_mutex_lock(&mgr->config_lock, K_FOREVER);
 
-    if (!mgr->is_dirty || !mgr->flash_valid) {
+    if (mgr->save_lock || !mgr->is_dirty || !mgr->flash_valid) {
         k_mutex_unlock(&mgr->config_lock);
         return;
     }
@@ -206,6 +280,104 @@ static void channel_deferred_save_handler(struct k_work *work)
     channel_manager_save_internal(mgr);
 
     k_mutex_unlock(&mgr->config_lock);
+}
+
+void channel_manager_set_save_lock(channel_manager_t *mgr, bool lock)
+{
+    if (mgr == NULL) return;
+    k_mutex_lock(&mgr->config_lock, K_FOREVER);
+    mgr->save_lock = lock;
+    if (lock) {
+        struct k_work_sync sync;
+        k_work_cancel_delayable_sync(&mgr->deferred_save_work, &sync);
+    }
+    k_mutex_unlock(&mgr->config_lock);
+}
+
+int channel_manager_restore_from_flash(channel_manager_t *mgr)
+{
+    if (mgr == NULL || !mgr->flash_valid) {
+        return -EINVAL;
+    }
+
+    k_mutex_lock(&mgr->config_lock, K_FOREVER);
+
+    const struct flash_area *fa;
+    int rc = flash_area_open(STORAGE_PARTITION_ID, &fa);
+    if (rc != 0) {
+        LOG_ERR("Khong mo duoc flash_area khi restore: %d", rc);
+        k_mutex_unlock(&mgr->config_lock);
+        return rc;
+    }
+
+    flash_config_record_t rec;
+    uint32_t latest_slot_offset = UINT32_MAX;
+    uint32_t highest_version = 0;
+    bool found_valid = false;
+
+    for (uint32_t offset = 0; offset + FLASH_SLOT_SIZE <= fa->fa_size; offset += FLASH_SLOT_SIZE) {
+        int r_rc = flash_area_read(fa, offset, &rec, sizeof(rec));
+        if (r_rc != 0 || rec.header.magic_number == 0xFFFFFFFF) {
+            break;
+        }
+
+        if (rec.header.magic_number == CHANNEL_CONFIG_MAGIC) {
+            uint32_t crc = calc_record_crc32(rec.channels, CHANNEL_MAX_COUNT, rec.system_pin, sizeof(rec.system_pin),
+                                            &rec.cloud_cfg, rec.alarm_debounce_s, rec.screensaver_timeout_s);
+            if (crc == rec.header.crc32) {
+                if (!found_valid || rec.header.config_version >= highest_version) {
+                    highest_version = rec.header.config_version;
+                    latest_slot_offset = offset;
+                    found_valid = true;
+                }
+            }
+        }
+    }
+
+    if (found_valid && latest_slot_offset != UINT32_MAX) {
+        flash_area_read(fa, latest_slot_offset, &rec, sizeof(rec));
+        mgr->header = rec.header;
+
+        for (uint8_t i = 0; i < CHANNEL_MAX_COUNT; i++) {
+            channel_runtime_t *ch = &mgr->channels[i];
+            if (memcmp(&ch->config, &rec.channels[i], sizeof(ChannelConfig_t)) != 0) {
+                if (ch->state == CHANNEL_STATE_ACTIVE) {
+                    struct k_work_sync sync;
+                    k_work_cancel_delayable_sync(&ch->sample_work, &sync);
+                }
+                ch->config = rec.channels[i];
+                if (ch->config.is_enabled != 0) {
+                    ch->driver_ops = driver_registry_get_ops(ch->config.channel_id, (channel_interface_mode_t)ch->config.interface_mode);
+                    driver_registry_init_channel_hw(ch->config.channel_id, (channel_interface_mode_t)ch->config.interface_mode);
+                    ch->state = CHANNEL_STATE_ACTIVE;
+                    uint16_t interval = ch->config.sample_interval_ms >= 50 ? ch->config.sample_interval_ms : 1000;
+                    k_work_reschedule(&ch->sample_work, K_MSEC(interval));
+                } else {
+                    driver_registry_deinit_channel_hw(ch->config.channel_id);
+                    ch->state = CHANNEL_STATE_UNCONFIGURED;
+                }
+            }
+        }
+
+        if (rec.system_pin[0] >= '0' && rec.system_pin[0] <= '9') {
+            strncpy(mgr->system_pin, rec.system_pin, sizeof(mgr->system_pin) - 1);
+            mgr->system_pin[sizeof(mgr->system_pin) - 1] = '\0';
+        }
+        mgr->cloud_cfg = rec.cloud_cfg;
+        mgr->alarm_debounce_s = (rec.alarm_debounce_s != 0xFFFF && rec.alarm_debounce_s > 0) ? rec.alarm_debounce_s : 3;
+        mgr->screensaver_timeout_s = (rec.screensaver_timeout_s != 0xFFFF && rec.screensaver_timeout_s > 0) ? rec.screensaver_timeout_s : 300;
+
+        LOG_INF("Rollback RAM tu Flash thanh cong! Version: %u, CRC: 0x%08X",
+                mgr->header.config_version, mgr->header.crc32);
+    }
+
+    mgr->is_dirty = false;
+    struct k_work_sync sync;
+    k_work_cancel_delayable_sync(&mgr->deferred_save_work, &sync);
+
+    flash_area_close(fa);
+    k_mutex_unlock(&mgr->config_lock);
+    return 0;
 }
 
 /* ========================================================================= */
@@ -249,35 +421,38 @@ int channel_manager_init(channel_manager_t *mgr, fault_manager_t *fault_mgr)
         uint32_t first_empty_offset = UINT32_MAX;
         uint32_t latest_slot_offset = UINT32_MAX;
         uint32_t highest_version = 0;
-        flash_config_record_t best_record;
         bool found_valid = false;
+        flash_config_record_t rec;
 
         for (uint32_t offset = 0; offset + FLASH_SLOT_SIZE <= fa->fa_size; offset += FLASH_SLOT_SIZE) {
-            flash_config_record_t rec;
-            int r_rc = flash_area_read(fa, offset, &rec, sizeof(rec));
+            config_table_header_t hdr;
+            int r_rc = flash_area_read(fa, offset, &hdr, sizeof(hdr));
             if (r_rc != 0) {
                 LOG_ERR("Loi doc Flash tai offset 0x%05X: %d", offset, r_rc);
                 break;
             }
 
             /* Slot trống trên Flash NOR có giá trị 0xFFFFFFFF */
-            if (rec.header.magic_number == 0xFFFFFFFF) {
+            if (hdr.magic_number == 0xFFFFFFFF) {
                 first_empty_offset = offset;
                 break;
             }
 
-            if (rec.header.magic_number == CHANNEL_CONFIG_MAGIC) {
-                uint32_t crc = calc_crc32((const uint8_t *)rec.channels, sizeof(rec.channels));
-                if (crc == rec.header.crc32) {
-                    if (!found_valid || rec.header.config_version >= highest_version) {
-                        highest_version = rec.header.config_version;
-                        latest_slot_offset = offset;
-                        best_record = rec;
-                        found_valid = true;
+            if (hdr.magic_number == CHANNEL_CONFIG_MAGIC) {
+                int rec_rc = flash_area_read(fa, offset, &rec, sizeof(rec));
+                if (rec_rc == 0) {
+                    uint32_t crc_1024 = calc_record_crc32(rec.channels, CHANNEL_MAX_COUNT, rec.system_pin, sizeof(rec.system_pin),
+                                                           &rec.cloud_cfg, rec.alarm_debounce_s, rec.screensaver_timeout_s);
+                    if (crc_1024 == rec.header.crc32) {
+                        if (!found_valid || rec.header.config_version >= highest_version) {
+                            highest_version = rec.header.config_version;
+                            latest_slot_offset = offset;
+                            found_valid = true;
+                        }
+                    } else {
+                        LOG_WRN("Slot tai 0x%05X hong CRC (0x%08X != 0x%08X), bo qua",
+                                offset, rec.header.crc32, crc_1024);
                     }
-                } else {
-                    LOG_WRN("Slot tai 0x%05X hong CRC (0x%08X != 0x%08X), bo qua",
-                            offset, rec.header.crc32, crc);
                 }
             }
         }
@@ -289,20 +464,65 @@ int channel_manager_init(channel_manager_t *mgr, fault_manager_t *fault_mgr)
         }
 
         if (found_valid) {
-            mgr->header = best_record.header;
-            for (uint8_t i = 0; i < CHANNEL_MAX_COUNT; i++) {
-                mgr->channels[i].config = best_record.channels[i];
+            /* Nạp cấu hình từ slot mới nhất hợp lệ */
+            if (latest_slot_offset != UINT32_MAX) {
+                flash_area_read(fa, latest_slot_offset, &rec, sizeof(rec));
             }
+            mgr->header = rec.header;
+            for (uint8_t i = 0; i < CHANNEL_MAX_COUNT; i++) {
+                mgr->channels[i].config = rec.channels[i];
+            }
+            if (rec.system_pin[0] >= '0' && rec.system_pin[0] <= '9') {
+                strncpy(mgr->system_pin, rec.system_pin, sizeof(mgr->system_pin) - 1);
+                mgr->system_pin[sizeof(mgr->system_pin) - 1] = '\0';
+            } else {
+                strcpy(mgr->system_pin, "1234");
+            }
+            if (rec.cloud_cfg.broker_host[0] != '\0' && (uint8_t)rec.cloud_cfg.broker_host[0] != 0xFF) {
+                mgr->cloud_cfg = rec.cloud_cfg;
+            } else {
+                mgr->cloud_cfg.protocol = CLOUD_PROTO_MQTT;
+                strcpy(mgr->cloud_cfg.broker_host, "broker.emqx.io");
+                mgr->cloud_cfg.broker_port = 1883;
+                mgr->cloud_cfg.uplink_interval_s = 10;
+            }
+            mgr->alarm_debounce_s = (rec.alarm_debounce_s != 0xFFFF && rec.alarm_debounce_s > 0) ? rec.alarm_debounce_s : 3;
+            mgr->screensaver_timeout_s = (rec.screensaver_timeout_s != 0xFFFF && rec.screensaver_timeout_s > 0) ? rec.screensaver_timeout_s : 300;
             mgr->is_dirty = false;
-            LOG_INF("Khoi phuc thanh cong cau hinh tu Flash Slot %u (offset 0x%05X)! Version: %u, CRC: 0x%08X",
+            LOG_INF("Khoi phuc thanh cong cau hinh tu Flash Slot %u (offset 0x%05X)! Version: %u, CRC: 0x%08X, PIN: %s, Cloud: %s:%u",
                     latest_slot_offset / FLASH_SLOT_SIZE, latest_slot_offset,
-                    mgr->header.config_version, mgr->header.crc32);
+                    mgr->header.config_version, mgr->header.crc32, mgr->system_pin,
+                    mgr->cloud_cfg.broker_host, mgr->cloud_cfg.broker_port);
         } else {
-            mgr->header.magic_number = CHANNEL_CONFIG_MAGIC;
+            /* Chưa có slot chuẩn 1024B nào -> Xóa Sector 11 và tạo cấu hình mặc định Slot 0 */
+            LOG_INF("Chua co slot 1024B hop le (Magic 0x%08X). Xoa Sector 11 va tao mac dinh...", CHANNEL_CONFIG_MAGIC);
+            flash_area_erase(fa, 0, fa->fa_size);
+
+            LOG_INF("Tao cau hinh mac dinh Slot 0.");
+            mgr->channels[0].config.channel_id = 1;
+            mgr->channels[0].config.is_enabled = 1;
+            mgr->channels[0].config.interface_mode = MODE_ADC_SINGLE;
+            mgr->channels[0].config.metric_type = METRIC_TEMPERATURE;
+            mgr->channels[0].config.unit_type = UNIT_CELSIUS;
+            mgr->channels[0].config.sample_interval_ms = 1000;
+            mgr->channels[0].config.calib_type = CALIB_LINEAR;
+            mgr->channels[0].config.calib.adc.scale_a = 100.0f;
+            mgr->channels[0].config.calib.adc.offset_b = 0.0f;
+            strcpy(mgr->system_pin, "1234");
             mgr->header.config_version = 1;
-            mgr->header.crc32 = 0;
-            mgr->is_dirty = true;
-            LOG_INF("Chua co cau hinh tren Flash. Chay voi cau hinh RAM mac dinh.");
+
+            mgr->cloud_cfg.protocol = CLOUD_PROTO_MQTT;
+            strcpy(mgr->cloud_cfg.broker_host, "broker.emqx.io");
+            mgr->cloud_cfg.broker_port = 1883;
+            mgr->cloud_cfg.uplink_interval_s = 10;
+            mgr->alarm_debounce_s = 3;
+            mgr->screensaver_timeout_s = 300;
+            mgr->header.magic_number = CHANNEL_CONFIG_MAGIC;
+            mgr->current_slot_offset = 0;
+
+            /* Lưu ngay vào Slot 0 chuẩn 1024B */
+            channel_manager_save_internal(mgr);
+            mgr->is_dirty = false;
         }
 
         flash_area_close(fa);
@@ -435,10 +655,12 @@ int channel_manager_configure(channel_manager_t *mgr,
         ch->state = CHANNEL_STATE_UNCONFIGURED;
     }
 
-    /* 7. Tăng phiên bản cấu hình và hẹn giờ Deferred Write 10s */
+    /* 7. Tăng phiên bản cấu hình và hẹn giờ Deferred Write 10s (chỉ khi không bị khóa save_lock) */
     mgr->header.config_version++;
     mgr->is_dirty = true;
-    k_work_reschedule(&mgr->deferred_save_work, K_SECONDS(DEFERRED_SAVE_DELAY_SEC));
+    if (!mgr->save_lock) {
+        k_work_reschedule(&mgr->deferred_save_work, K_SECONDS(DEFERRED_SAVE_DELAY_SEC));
+    }
 
     LOG_INF("Da cau hinh CH_%02u [%s] -> Version: %u, Hen gio luu NVS sau %ds",
             id, ch->name, mgr->header.config_version, DEFERRED_SAVE_DELAY_SEC);
@@ -772,9 +994,141 @@ int channel_manager_factory_reset(channel_manager_t *mgr)
     mgr->header.magic_number = CHANNEL_CONFIG_MAGIC;
     mgr->header.config_version = 1;
     mgr->header.crc32 = 0;
+    strcpy(mgr->system_pin, "1234");
+    mgr->cloud_cfg.protocol = CLOUD_PROTO_MQTT;
+    strcpy(mgr->cloud_cfg.broker_host, "broker.emqx.io");
+    mgr->cloud_cfg.broker_port = 1883;
+    mgr->cloud_cfg.uplink_interval_s = 10;
+    mgr->alarm_debounce_s = 3;
+    mgr->screensaver_timeout_s = 300;
     mgr->is_dirty = false;
 
     LOG_INF("Factory reset thanh cong!");
     k_mutex_unlock(&mgr->config_lock);
+    return 0;
+}
+
+int channel_manager_get_pin(channel_manager_t *mgr, char *out_pin, size_t max_len)
+{
+    if (mgr == NULL || out_pin == NULL || max_len == 0) {
+        return -EINVAL;
+    }
+    k_mutex_lock(&mgr->config_lock, K_FOREVER);
+    if (mgr->system_pin[0] == '\0') {
+        strncpy(out_pin, "1234", max_len - 1);
+    } else {
+        strncpy(out_pin, mgr->system_pin, max_len - 1);
+    }
+    out_pin[max_len - 1] = '\0';
+    k_mutex_unlock(&mgr->config_lock);
+    return 0;
+}
+
+int channel_manager_set_pin(channel_manager_t *mgr, const char *new_pin)
+{
+    if (mgr == NULL || new_pin == NULL) {
+        return -EINVAL;
+    }
+    size_t len = strlen(new_pin);
+    if (len < 4 || len > 6) {
+        return -EINVAL;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (new_pin[i] < '0' || new_pin[i] > '9') {
+            return -EINVAL;
+        }
+    }
+
+    k_mutex_lock(&mgr->config_lock, K_FOREVER);
+    strncpy(mgr->system_pin, new_pin, sizeof(mgr->system_pin) - 1);
+    mgr->system_pin[sizeof(mgr->system_pin) - 1] = '\0';
+    mgr->header.config_version++;
+    mgr->is_dirty = true;
+    k_mutex_unlock(&mgr->config_lock);
+
+    /* Lưu ngay vào Flash Rolling Slot */
+    k_work_reschedule(&mgr->deferred_save_work, K_SECONDS(DEFERRED_SAVE_DELAY_SEC));
+
+    LOG_INF("Da doi ma PIN he thong thanh: %s", mgr->system_pin);
+    return 0;
+}
+
+int channel_manager_get_cloud_config(channel_manager_t *mgr, cloud_config_t *out_cfg)
+{
+    if (mgr == NULL || out_cfg == NULL) {
+        return -EINVAL;
+    }
+    k_mutex_lock(&mgr->config_lock, K_FOREVER);
+    *out_cfg = mgr->cloud_cfg;
+    k_mutex_unlock(&mgr->config_lock);
+    return 0;
+}
+
+int channel_manager_set_cloud_config(channel_manager_t *mgr, const cloud_config_t *in_cfg)
+{
+    if (mgr == NULL || in_cfg == NULL) {
+        return -EINVAL;
+    }
+    k_mutex_lock(&mgr->config_lock, K_FOREVER);
+    mgr->cloud_cfg = *in_cfg;
+    mgr->header.config_version++;
+    mgr->is_dirty = true;
+    k_mutex_unlock(&mgr->config_lock);
+
+    k_work_reschedule(&mgr->deferred_save_work, K_SECONDS(DEFERRED_SAVE_DELAY_SEC));
+    LOG_INF("Da cap nhat Cloud Config: Proto %u, Host %s:%u, Interval %us",
+            mgr->cloud_cfg.protocol, mgr->cloud_cfg.broker_host, mgr->cloud_cfg.broker_port, mgr->cloud_cfg.uplink_interval_s);
+    return 0;
+}
+
+int channel_manager_get_alarm_debounce(channel_manager_t *mgr, uint16_t *out_debounce_s)
+{
+    if (mgr == NULL || out_debounce_s == NULL) {
+        return -EINVAL;
+    }
+    k_mutex_lock(&mgr->config_lock, K_FOREVER);
+    *out_debounce_s = mgr->alarm_debounce_s;
+    k_mutex_unlock(&mgr->config_lock);
+    return 0;
+}
+
+int channel_manager_set_alarm_debounce(channel_manager_t *mgr, uint16_t in_debounce_s)
+{
+    if (mgr == NULL) {
+        return -EINVAL;
+    }
+    k_mutex_lock(&mgr->config_lock, K_FOREVER);
+    mgr->alarm_debounce_s = in_debounce_s;
+    mgr->header.config_version++;
+    mgr->is_dirty = true;
+    k_mutex_unlock(&mgr->config_lock);
+
+    k_work_reschedule(&mgr->deferred_save_work, K_SECONDS(DEFERRED_SAVE_DELAY_SEC));
+    return 0;
+}
+
+int channel_manager_get_screensaver_timeout(channel_manager_t *mgr, uint16_t *out_timeout_s)
+{
+    if (mgr == NULL || out_timeout_s == NULL) {
+        return -EINVAL;
+    }
+    k_mutex_lock(&mgr->config_lock, K_FOREVER);
+    *out_timeout_s = mgr->screensaver_timeout_s;
+    k_mutex_unlock(&mgr->config_lock);
+    return 0;
+}
+
+int channel_manager_set_screensaver_timeout(channel_manager_t *mgr, uint16_t in_timeout_s)
+{
+    if (mgr == NULL) {
+        return -EINVAL;
+    }
+    k_mutex_lock(&mgr->config_lock, K_FOREVER);
+    mgr->screensaver_timeout_s = in_timeout_s;
+    mgr->header.config_version++;
+    mgr->is_dirty = true;
+    k_mutex_unlock(&mgr->config_lock);
+
+    k_work_reschedule(&mgr->deferred_save_work, K_SECONDS(DEFERRED_SAVE_DELAY_SEC));
     return 0;
 }
