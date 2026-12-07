@@ -8,19 +8,15 @@
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/logging/log.h>
 
-#include "sensor_manager.h"
+#include "channel_manager.h"
 #include "fault_manager.h"
 #include "app_fsm.h"
-#include "mock_sensor.h"
-#include "bsp_uart.h"
-#include "bsp_button.h"
-#include "bsp_lcd.h"
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
 /* Context toàn cục của hệ thống */
 static app_context_t g_app;
-static sensor_manager_t g_sensor_mgr;
+static channel_manager_t g_channel_mgr;
 static fault_manager_t g_fault_mgr;
 
 /* Node LED debug trên bo mạch (PE4) */
@@ -38,20 +34,17 @@ int main(void)
         gpio_pin_configure_dt(&s_debug_led, GPIO_OUTPUT_INACTIVE);
     }
 
-    /* 2. Đăng ký các kênh cảm biến vào Sensor Manager */
-    sensor_manager_init(&g_sensor_mgr);
-    sensor_manager_register_channel(&g_sensor_mgr, "NhietDo", UNIT_CELSIUS, mock_sensor_get_temperature_ops());
-    sensor_manager_register_channel(&g_sensor_mgr, "Dong4_20mA", UNIT_MILLIAMP, mock_sensor_get_current_loop_ops());
-
-    /* 3. Khởi tạo Fault Manager */
+    /* 2. Khởi tạo Fault Manager */
     fault_manager_init(&g_fault_mgr);
 
-    /* 4. Khởi tạo ngoại vi UART với Zephyr k_msgq */
-    bsp_uart_init();
+    /* 3. Khởi tạo Channel Manager (Mount Flash NVS, nạp cấu hình đã lưu) */
+    channel_manager_init(&g_channel_mgr, &g_fault_mgr);
 
-    /* 5. Khởi tạo FSM với các driver BSP trực tiếp */
+    
+
+    /* 4. Khởi tạo FSM với các driver BSP trực tiếp */
     app_dependencies_t deps = {
-        .sensor_mgr   = &g_sensor_mgr,
+        .channel_mgr  = &g_channel_mgr,
         .fault_mgr    = &g_fault_mgr,
         .button_count = 16
     };

@@ -3,11 +3,25 @@
 
 #include <stdint.h>
 #include <stdbool.h>
-#include "sensor_manager.h" /* Tái sử dụng enum sensor_unit_t */
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* ========================================================================= */
+/* ĐƠN VỊ ĐO LƯỜNG (ENGINEERING UNITS)                                       */
+/* ========================================================================= */
+
+typedef enum {
+    UNIT_CELSIUS = 0,       /**< °C (Nhiệt độ) */
+    UNIT_PERCENT_RH,        /**< %RH (Độ ẩm) */
+    UNIT_MILLIAMP,          /**< mA (Dòng công nghiệp 4-20mA) */
+    UNIT_VOLT,              /**< V (Điện áp DC) */
+    UNIT_PH,                /**< pH (Độ kiềm/axit) */
+    UNIT_BAR,               /**< Bar (Áp suất) */
+    UNIT_PPM,               /**< ppm (Nồng độ khí CO2/chất hòa tan) */
+    UNIT_RAW                /**< Giá trị thô / không đơn vị */
+} sensor_unit_t;
 
 /* ========================================================================= */
 /* HẰNG SỐ HỆ THỐNG                                                          */
@@ -15,6 +29,43 @@ extern "C" {
 
 #define CHANNEL_MAX_COUNT          18          /**< Tổng số cổng vật lý của trạm */
 #define CHANNEL_CONFIG_MAGIC       0x55AA1234  /**< Magic nhận diện phân vùng NVS hợp lệ */
+#define CHANNEL_NAME_MAX_LEN       16          /**< Độ dài tối đa nhãn kênh (kể cả '\0') */
+
+/* ========================================================================= */
+/* DỮ LIỆU BÁO CÁO TELEMETRY SNAPSHOT DTO                                    */
+/* ========================================================================= */
+
+/**
+ * @brief Một dòng dữ liệu đo lường trong bản báo cáo.
+ */
+typedef struct {
+    uint8_t        channel_id;                 /**< ID cổng vật lý: 1 .. 18 */
+    char           name[CHANNEL_NAME_MAX_LEN]; /**< Tên nhãn (vd: "NhietDo") */
+    double         value;                      /**< Giá trị đo sau khi calib */
+    sensor_unit_t  unit;                       /**< Đơn vị đo */
+    bool           is_valid;                   /**< true nếu dữ liệu tin cậy */
+    uint16_t       fault_code;                 /**< Mã lỗi hiện tại */
+} channel_telemetry_item_t;
+
+/* Tên định danh tương thích ngược */
+typedef channel_telemetry_item_t sensor_channel_t;
+
+/**
+ * @brief Tờ báo cáo chụp nhanh toàn bộ trạm (dùng cho LCD & UART).
+ */
+typedef struct {
+    uint8_t                  total_channels;
+    channel_telemetry_item_t channels[CHANNEL_MAX_COUNT];
+    uint32_t                 timestamp_sec;
+} channel_snapshot_t;
+
+/* Tên định danh tương thích ngược */
+typedef channel_snapshot_t sensor_telemetry_snapshot_t;
+
+/**
+ * @brief Chuyển đổi mã enum đơn vị đo lường sang chuỗi ký tự hiển thị.
+ */
+const char *sensor_unit_to_str(sensor_unit_t unit);
 
 /* ========================================================================= */
 /* CÁC ENUM ĐỊNH DANH (CHẾ ĐỘ, ĐẠI LƯỢNG, CALIB)                             */
@@ -28,7 +79,7 @@ typedef enum {
     MODE_ADC_SINGLE     = 1,  /**< Đọc Analog đơn (0-3.3V hoặc qua Op-amp) */
     MODE_DIGITAL_IN     = 2,  /**< Đọc ngõ vào số logic (Opto cách ly) */
     MODE_PULSE_COUNTER  = 3,  /**< Đếm xung tốc độ cao (HCPL-0630) */
-    MODE_OUTPUT         = 4,  /**< Điều khiển ngõ ra (MOSFET Open-Drain / Relay) */
+    MODE_OUT_CONTROL        = 4,  /**< Điều khiển ngõ ra (MOSFET Open-Drain / Relay) */
     MODE_I2C            = 5,  /**< Cảm biến giao tiếp bus I2C */
     MODE_RS485          = 6,  /**< Cảm biến / Thiết bị Modbus RTU qua RS485 */
     MODE_RS232          = 7,  /**< Giao tiếp RS232 chuẩn công nghiệp */
@@ -64,13 +115,34 @@ typedef enum {
 /* CẤU TRÚC DỮ LIỆU ĐÓNG GÓI (PACKED BINARY PROTOCOL)                         */
 /* ========================================================================= */
 
+/**
+ * @brief Kiểu dữ liệu thô trả về từ thanh ghi Modbus RTU.
+ */
+typedef enum {
+    MODBUS_DATA_TYPE_INT16   = 0,  /**< Số nguyên 16-bit có dấu */
+    MODBUS_DATA_TYPE_UINT16  = 1,  /**< Số nguyên 16-bit không dấu */
+    MODBUS_DATA_TYPE_FLOAT32 = 2,  /**< Số thực 32-bit chuẩn IEEE-754 */
+    MODBUS_DATA_TYPE_INT32   = 3,  /**< Số nguyên 32-bit có dấu */
+    MODBUS_DATA_TYPE_UINT32  = 4   /**< Số nguyên 32-bit không dấu */
+} modbus_data_type_t;
+
+/**
+ * @brief Chế độ hoán đổi byte / word cho dữ liệu Modbus RTU.
+ */
+typedef enum {
+    MODBUS_BYTE_SWAP_ABCD = 0,     /**< Big-Endian chuẩn (AB CD) */
+    MODBUS_BYTE_SWAP_CDAB = 1,     /**< Word Swap (CD AB) */
+    MODBUS_BYTE_SWAP_BADC = 2,     /**< Byte Swap (BA DC) */
+    MODBUS_BYTE_SWAP_DCBA = 3      /**< Little-Endian toàn phần (DC BA) */
+} modbus_byte_swap_t;
+
 #pragma pack(push, 1)
 
 /**
- * @brief Tham số hiệu chuẩn động cho từng loại cổng (Tối đa 12 bytes).
+ * @brief Tham số hiệu chuẩn động cho từng loại cổng (Đúng 12 bytes).
  */
 typedef union {
-    /* Nhánh dành cho cảm biến Analog ADC */
+    /* Nhánh dành cho cảm biến Analog ADC (12 bytes) */
     struct {
         float    scale_a;       /**< Hệ số góc (slope) */
         float    offset_b;      /**< Độ lệch điểm 0 (bias/offset) */
@@ -78,12 +150,16 @@ typedef union {
         uint16_t raw_max_mv;    /**< Điện áp mV tối đa hợp lệ */
     } adc;
 
-    /* Nhánh dành cho cảm biến Modbus RTU qua RS485 */
+    /* Nhánh dành cho cảm biến Modbus RTU qua RS485 (Đúng 12 bytes) */
     struct {
         uint8_t  slave_id;       /**< Địa chỉ Slave (1 - 247) */
         uint8_t  function_code;  /**< Mã hàm đọc (0x03 Read Holding, 0x04 Read Input) */
-        uint16_t register_addr;  /**< Địa chỉ thanh ghi */
-        uint8_t  byte_swap_mode; /**< Thứ tự byte: 0: AB CD, 1: CD AB, 2: BA DC */
+        uint16_t register_addr;  /**< Địa chỉ thanh ghi bắt đầu */
+        uint8_t  reg_count;      /**< Số lượng thanh ghi cần đọc (1 hoặc 2) */
+        uint8_t  data_type;      /**< modbus_data_type_t (INT16, UINT16, FLOAT32...) */
+        uint8_t  byte_swap_mode; /**< modbus_byte_swap_t (ABCD, CDAB, BADC, DCBA) */
+        uint8_t  reserved;       /**< Byte đệm căn gióng */
+        float    scale_factor;   /**< Hệ số tỷ lệ nhân với giá trị thô */
     } modbus;
 } channel_calib_params_t;
 
