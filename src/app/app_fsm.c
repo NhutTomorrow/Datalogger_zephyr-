@@ -124,53 +124,66 @@ static void on_uart_packet_received(const comm_packet_t *packet, void *user_ctx)
 
     case COMM_CMD_SET_LOGGING_MODE:
     {
-        if (packet->len >= sizeof(comm_payload_logging_t))
+        if (packet->len < sizeof(comm_payload_logging_t))
         {
-            const comm_payload_logging_t *log_cmd = (const comm_payload_logging_t *)packet->payload;
-            app->logging_enabled = (log_cmd->enable != 0);
-            if (log_cmd->sample_interval_ms > 0)
-            {
-                app->logging_interval_ms = log_cmd->sample_interval_ms;
-            }
-            if (app->state != FSM_STATE_ERROR)
-            {
-                app->state = app->logging_enabled ? FSM_STATE_LOGGING : FSM_STATE_IDLE;
-            }
-            comm_payload_ack_t ack = {.acked_cmd = packet->cmd, .status = COMM_ERR_OK};
-            app_send_uart_response(app, COMM_CMD_ACK, packet->seq, &ack, sizeof(ack));
+            comm_payload_nack_t nack = {.failed_cmd = packet->cmd, .error_code = COMM_ERR_INVALID_PARAM};
+            app_send_uart_response(app, COMM_CMD_NACK, packet->seq, &nack, sizeof(nack));
+            break;
         }
+
+        const comm_payload_logging_t *log_cmd = (const comm_payload_logging_t *)packet->payload;
+        app->logging_enabled = (log_cmd->enable != 0);
+        if (log_cmd->sample_interval_ms > 0)
+        {
+            app->logging_interval_ms = log_cmd->sample_interval_ms;
+        }
+        if (app->state != FSM_STATE_ERROR)
+        {
+            app->state = app->logging_enabled ? FSM_STATE_LOGGING : FSM_STATE_IDLE;
+        }
+        comm_payload_ack_t ack = {.acked_cmd = packet->cmd, .status = COMM_ERR_OK};
+        app_send_uart_response(app, COMM_CMD_ACK, packet->seq, &ack, sizeof(ack));
         break;
     }
 
     case COMM_CMD_INJECT_FAULT_TEST:
     {
-        if (packet->len >= sizeof(comm_payload_inject_fault_t))
+        if (packet->len < sizeof(comm_payload_inject_fault_t))
         {
-            const comm_payload_inject_fault_t *inj = (const comm_payload_inject_fault_t *)packet->payload;
-            if (inj->action != 0)
-            {
-                fault_manager_set(app->fault_mgr, inj->fault_code);
-            }
-            else
-            {
-                fault_manager_clear(app->fault_mgr, inj->fault_code);
-            }
-            comm_payload_ack_t ack = {.acked_cmd = packet->cmd, .status = COMM_ERR_OK};
-            app_send_uart_response(app, COMM_CMD_ACK, packet->seq, &ack, sizeof(ack));
+            comm_payload_nack_t nack = {.failed_cmd = packet->cmd, .error_code = COMM_ERR_INVALID_PARAM};
+            app_send_uart_response(app, COMM_CMD_NACK, packet->seq, &nack, sizeof(nack));
+            break;
         }
+
+        const comm_payload_inject_fault_t *inj = (const comm_payload_inject_fault_t *)packet->payload;
+        if (inj->action != 0)
+        {
+            fault_manager_set(app->fault_mgr, inj->fault_code);
+        }
+        else
+        {
+            fault_manager_clear(app->fault_mgr, inj->fault_code);
+        }
+        comm_payload_ack_t ack = {.acked_cmd = packet->cmd, .status = COMM_ERR_OK};
+        app_send_uart_response(app, COMM_CMD_ACK, packet->seq, &ack, sizeof(ack));
         break;
     }
+
     case COMM_CMD_SET_BACKLIGHT:
     {
-        if (packet->len >= 1)
+        if (packet->len < 1)
         {
-            uint8_t enable = packet->payload[0];
-            bsp_lcd_fsmc_set_backlight(enable != 0);
-
-            /* Phản hồi ACK về cho ESP32 */
-            comm_payload_ack_t ack = {.acked_cmd = packet->cmd, .status = COMM_ERR_OK};
-            app_send_uart_response(app, COMM_CMD_ACK, packet->seq, &ack, sizeof(ack));
+            comm_payload_nack_t nack = {.failed_cmd = packet->cmd, .error_code = COMM_ERR_INVALID_PARAM};
+            app_send_uart_response(app, COMM_CMD_NACK, packet->seq, &nack, sizeof(nack));
+            break;
         }
+
+        uint8_t enable = packet->payload[0];
+        bsp_lcd_fsmc_set_backlight(enable != 0);
+
+        /* Phản hồi ACK về cho ESP32 */
+        comm_payload_ack_t ack = {.acked_cmd = packet->cmd, .status = COMM_ERR_OK};
+        app_send_uart_response(app, COMM_CMD_ACK, packet->seq, &ack, sizeof(ack));
         break;
     }
     case COMM_CMD_RESET_MCU:
@@ -235,6 +248,13 @@ static void on_uart_packet_received(const comm_packet_t *packet, void *user_ctx)
         if (packet->len < sizeof(ChannelConfig_t))
         {
             comm_payload_nack_t nack = {.failed_cmd = packet->cmd, .error_code = COMM_ERR_INVALID_PARAM};
+            app_send_uart_response(app, COMM_CMD_NACK, packet->seq, &nack, sizeof(nack));
+            break;
+        }
+
+        if (app->ai_proposal_pending)
+        {
+            comm_payload_nack_t nack = {.failed_cmd = packet->cmd, .error_code = COMM_ERR_BUSY};
             app_send_uart_response(app, COMM_CMD_NACK, packet->seq, &nack, sizeof(nack));
             break;
         }
@@ -481,6 +501,14 @@ static void on_uart_packet_received(const comm_packet_t *packet, void *user_ctx)
         }
         break;
     }
+    case COMM_CMD_RESP_CLOUD_CONFIG:
+    case COMM_CMD_ACK:
+    case COMM_CMD_NACK:
+    {
+        /* Các gói phản hồi từ ESP32 -> STM32: tiếp nhận im lặng, tuyệt đối không trả NACK ngược lại */
+        break;
+    }
+
     default:
     {
         comm_payload_nack_t nack = {.failed_cmd = packet->cmd, .error_code = COMM_ERR_UNKNOWN_CMD};
