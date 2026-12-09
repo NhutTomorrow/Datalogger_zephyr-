@@ -16,6 +16,7 @@
 #include "bsp_dout.h"
 
 #include "../services/channel_hw_caps.h"
+#include "keypad_multitap.h"
 
 #define BOOT_SCREEN_DURATION_MS 5000
 #define ERROR_TOGGLE_INTERVAL_MS 2000
@@ -123,53 +124,66 @@ static void on_uart_packet_received(const comm_packet_t *packet, void *user_ctx)
 
     case COMM_CMD_SET_LOGGING_MODE:
     {
-        if (packet->len >= sizeof(comm_payload_logging_t))
+        if (packet->len < sizeof(comm_payload_logging_t))
         {
-            const comm_payload_logging_t *log_cmd = (const comm_payload_logging_t *)packet->payload;
-            app->logging_enabled = (log_cmd->enable != 0);
-            if (log_cmd->sample_interval_ms > 0)
-            {
-                app->logging_interval_ms = log_cmd->sample_interval_ms;
-            }
-            if (app->state != FSM_STATE_ERROR)
-            {
-                app->state = app->logging_enabled ? FSM_STATE_LOGGING : FSM_STATE_IDLE;
-            }
-            comm_payload_ack_t ack = {.acked_cmd = packet->cmd, .status = COMM_ERR_OK};
-            app_send_uart_response(app, COMM_CMD_ACK, packet->seq, &ack, sizeof(ack));
+            comm_payload_nack_t nack = {.failed_cmd = packet->cmd, .error_code = COMM_ERR_INVALID_PARAM};
+            app_send_uart_response(app, COMM_CMD_NACK, packet->seq, &nack, sizeof(nack));
+            break;
         }
+
+        const comm_payload_logging_t *log_cmd = (const comm_payload_logging_t *)packet->payload;
+        app->logging_enabled = (log_cmd->enable != 0);
+        if (log_cmd->sample_interval_ms > 0)
+        {
+            app->logging_interval_ms = log_cmd->sample_interval_ms;
+        }
+        if (app->state != FSM_STATE_ERROR)
+        {
+            app->state = app->logging_enabled ? FSM_STATE_LOGGING : FSM_STATE_IDLE;
+        }
+        comm_payload_ack_t ack = {.acked_cmd = packet->cmd, .status = COMM_ERR_OK};
+        app_send_uart_response(app, COMM_CMD_ACK, packet->seq, &ack, sizeof(ack));
         break;
     }
 
     case COMM_CMD_INJECT_FAULT_TEST:
     {
-        if (packet->len >= sizeof(comm_payload_inject_fault_t))
+        if (packet->len < sizeof(comm_payload_inject_fault_t))
         {
-            const comm_payload_inject_fault_t *inj = (const comm_payload_inject_fault_t *)packet->payload;
-            if (inj->action != 0)
-            {
-                fault_manager_set(app->fault_mgr, inj->fault_code);
-            }
-            else
-            {
-                fault_manager_clear(app->fault_mgr, inj->fault_code);
-            }
-            comm_payload_ack_t ack = {.acked_cmd = packet->cmd, .status = COMM_ERR_OK};
-            app_send_uart_response(app, COMM_CMD_ACK, packet->seq, &ack, sizeof(ack));
+            comm_payload_nack_t nack = {.failed_cmd = packet->cmd, .error_code = COMM_ERR_INVALID_PARAM};
+            app_send_uart_response(app, COMM_CMD_NACK, packet->seq, &nack, sizeof(nack));
+            break;
         }
+
+        const comm_payload_inject_fault_t *inj = (const comm_payload_inject_fault_t *)packet->payload;
+        if (inj->action != 0)
+        {
+            fault_manager_set(app->fault_mgr, inj->fault_code);
+        }
+        else
+        {
+            fault_manager_clear(app->fault_mgr, inj->fault_code);
+        }
+        comm_payload_ack_t ack = {.acked_cmd = packet->cmd, .status = COMM_ERR_OK};
+        app_send_uart_response(app, COMM_CMD_ACK, packet->seq, &ack, sizeof(ack));
         break;
     }
+
     case COMM_CMD_SET_BACKLIGHT:
     {
-        if (packet->len >= 1)
+        if (packet->len < 1)
         {
-            uint8_t enable = packet->payload[0];
-            bsp_lcd_fsmc_set_backlight(enable != 0);
-
-            /* Phản hồi ACK về cho ESP32 */
-            comm_payload_ack_t ack = {.acked_cmd = packet->cmd, .status = COMM_ERR_OK};
-            app_send_uart_response(app, COMM_CMD_ACK, packet->seq, &ack, sizeof(ack));
+            comm_payload_nack_t nack = {.failed_cmd = packet->cmd, .error_code = COMM_ERR_INVALID_PARAM};
+            app_send_uart_response(app, COMM_CMD_NACK, packet->seq, &nack, sizeof(nack));
+            break;
         }
+
+        uint8_t enable = packet->payload[0];
+        bsp_lcd_fsmc_set_backlight(enable != 0);
+
+        /* Phản hồi ACK về cho ESP32 */
+        comm_payload_ack_t ack = {.acked_cmd = packet->cmd, .status = COMM_ERR_OK};
+        app_send_uart_response(app, COMM_CMD_ACK, packet->seq, &ack, sizeof(ack));
         break;
     }
     case COMM_CMD_RESET_MCU:
@@ -234,6 +248,13 @@ static void on_uart_packet_received(const comm_packet_t *packet, void *user_ctx)
         if (packet->len < sizeof(ChannelConfig_t))
         {
             comm_payload_nack_t nack = {.failed_cmd = packet->cmd, .error_code = COMM_ERR_INVALID_PARAM};
+            app_send_uart_response(app, COMM_CMD_NACK, packet->seq, &nack, sizeof(nack));
+            break;
+        }
+
+        if (app->ai_proposal_pending)
+        {
+            comm_payload_nack_t nack = {.failed_cmd = packet->cmd, .error_code = COMM_ERR_BUSY};
             app_send_uart_response(app, COMM_CMD_NACK, packet->seq, &nack, sizeof(nack));
             break;
         }
@@ -421,6 +442,73 @@ static void on_uart_packet_received(const comm_packet_t *packet, void *user_ctx)
         app_send_uart_response(app, COMM_CMD_RESP_DYNAMIC_TELEMETRY, packet->seq, &telem, actual_len);
         break;
     }
+    case COMM_CMD_SET_PIN:
+    {
+        if (packet->len < sizeof(comm_payload_set_pin_t))
+        {
+            comm_payload_nack_t nack = {.failed_cmd = packet->cmd, .error_code = COMM_ERR_INVALID_PARAM};
+            app_send_uart_response(app, COMM_CMD_NACK, packet->seq, &nack, sizeof(nack));
+            break;
+        }
+
+        const comm_payload_set_pin_t *pin_cmd = (const comm_payload_set_pin_t *)packet->payload;
+        char current_pin[8] = {0};
+        if (app->channel_mgr != NULL) {
+            channel_manager_get_pin(app->channel_mgr, current_pin, sizeof(current_pin));
+        } else {
+            strcpy(current_pin, "1234");
+        }
+
+        /* 1. Kiểm tra xác thực mã PIN hiện tại */
+        if (strcmp(pin_cmd->current_pin, current_pin) != 0)
+        {
+            app->auth_failed_attempts++;
+            uint32_t now_ms = k_uptime_get_32();
+            if (app->auth_failed_attempts >= 3)
+            {
+                app->auth_lockout_until_tick = now_ms + 30000;
+            }
+            comm_payload_set_pin_resp_t resp = {
+                .status = COMM_ERR_AUTH_FAIL,
+                .message = "WRONG CURRENT PIN"
+            };
+            app_send_uart_response(app, COMM_CMD_RESP_SET_PIN, packet->seq, &resp, sizeof(resp));
+            break;
+        }
+
+        /* 2. Cập nhật mã PIN mới vào Flash */
+        int ret = -EINVAL;
+        if (app->channel_mgr != NULL) {
+            ret = channel_manager_set_pin(app->channel_mgr, pin_cmd->new_pin);
+        }
+        if (ret == 0)
+        {
+            app->auth_failed_attempts = 0;
+            comm_payload_set_pin_resp_t resp;
+            memset(&resp, 0, sizeof(resp));
+            resp.status = COMM_ERR_OK;
+            strncpy(resp.message, (pin_cmd->source == 1) ? "VOICE PIN UPDATED OK" : "APP PIN UPDATED OK", sizeof(resp.message) - 1);
+            app_send_uart_response(app, COMM_CMD_RESP_SET_PIN, packet->seq, &resp, sizeof(resp));
+            bsp_lcd_show_auth_screen(pin_cmd->source == 1 ? "PIN MOI (GIONG NOI)" : "PIN MOI (APP)", '\0', false);
+        }
+        else
+        {
+            comm_payload_set_pin_resp_t resp = {
+                .status = COMM_ERR_INVALID_PIN_FORMAT,
+                .message = "PIN MUST BE 4-6 NUMS"
+            };
+            app_send_uart_response(app, COMM_CMD_RESP_SET_PIN, packet->seq, &resp, sizeof(resp));
+        }
+        break;
+    }
+    case COMM_CMD_RESP_CLOUD_CONFIG:
+    case COMM_CMD_ACK:
+    case COMM_CMD_NACK:
+    {
+        /* Các gói phản hồi từ ESP32 -> STM32: tiếp nhận im lặng, tuyệt đối không trả NACK ngược lại */
+        break;
+    }
+
     default:
     {
         comm_payload_nack_t nack = {.failed_cmd = packet->cmd, .error_code = COMM_ERR_UNKNOWN_CMD};
@@ -490,8 +578,12 @@ static const char *s_comm_items[] = {
 #define COMM_COUNT ((uint8_t)(sizeof(s_comm_items) / sizeof(s_comm_items[0])))
 
 static const char *s_alarm_items[] = {
-    "Canh bao dut vong 4-20mA",
-    "Nguong canh bao qua dong"
+    "Chon kenh cai dat",
+    "Nguong cao (Alarm High)",
+    "Nguong thap (Alarm Low)",
+    "Do tre Hysteresis",
+    "Thoi gian chong doi (s)",
+    "Canh bao dut vong 4-20mA"
 };
 #define ALARM_COUNT ((uint8_t)(sizeof(s_alarm_items) / sizeof(s_alarm_items[0])))
 
@@ -526,6 +618,105 @@ static const char *s_unit_opts[] = {
 static const char *s_baud_opts[] = { "9600", "19200", "38400", "115200" };
 #define BAUD_OPTS_COUNT 4
 
+static const char *s_cloud_proto_opts[] = { "MQTT", "HTTP", "WEBSOCKET" };
+#define CLOUD_PROTO_OPTS_COUNT 3
+
+static const char *s_esp32_baud_opts[] = { "9600", "115200", "230400", "460800" };
+#define ESP32_BAUD_OPTS_COUNT 4
+
+static const char *s_screensaver_opts[] = { "1 PHUT", "5 PHUT", "10 PHUT", "LUON SANG" };
+#define SCREENSAVER_OPTS_COUNT 4
+
+static const char * const s_ch_select_opts[] = {
+    "Kenh 1", "Kenh 2", "Kenh 3", "Kenh 4", "Kenh 5", "Kenh 6",
+    "Kenh 7", "Kenh 8", "Kenh 9", "Kenh 10", "Kenh 11", "Kenh 12",
+    "Kenh 13", "Kenh 14", "Kenh 15", "Kenh 16", "Kenh 17", "Kenh 18"
+};
+#define CH_SELECT_OPTS_COUNT 18
+
+/* ========================================================================= */
+/* BẢNG MÔ TẢ THAM SỐ HƯỚNG DỮ LIỆU (TABLE-DRIVEN PARAMETER DESCRIPTORS)     */
+/* ========================================================================= */
+
+typedef struct {
+    edit_target_t       target;
+    const char         *label;
+    const char * const *options;
+    uint8_t             option_count;
+    const char         *unit;
+    bool                use_ch_unit;
+    bool                sync_channel_mgr;
+    bool                sets_dirty;
+    void (*commit_fn)(app_context_t *app, double num_val);
+} param_desc_t;
+
+static void commit_ch_enabled(app_context_t *a, double v)    { (void)v; a->staging_cfg.is_enabled = a->edit_enum_idx; }
+static void commit_ch_mode(app_context_t *a, double v)       { (void)v; a->staging_cfg.interface_mode = a->edit_enum_idx; }
+static void commit_ch_metric(app_context_t *a, double v)     { (void)v; a->staging_cfg.metric_type = a->edit_enum_idx; }
+static void commit_ch_unit(app_context_t *a, double v)       { (void)v; a->staging_cfg.unit_type = a->edit_enum_idx; }
+static void commit_log_enable(app_context_t *a, double v)    { (void)v; a->logging_enabled = (a->edit_enum_idx != 0); }
+static void commit_cloud_proto(app_context_t *a, double v)   { (void)v; a->staging_cloud_cfg.protocol = (cloud_protocol_t)a->edit_enum_idx; }
+static void commit_alarm_channel(app_context_t *a, double v) {
+    (void)v;
+    a->selected_channel_id = a->edit_enum_idx + 1;
+    if (a->channel_mgr != NULL) {
+        channel_manager_get_channel_config(a->channel_mgr, a->selected_channel_id, &a->staging_cfg);
+    }
+}
+static void commit_sys_screensaver(app_context_t *a, double v) {
+    (void)v;
+    static const uint16_t s_timeouts[] = { 60, 300, 600, 0 };
+    a->screensaver_timeout_s = s_timeouts[a->edit_enum_idx % SCREENSAVER_OPTS_COUNT];
+}
+static void commit_ch_scale_a(app_context_t *a, double v)    { a->staging_cfg.calib.adc.scale_a = (float)v; }
+static void commit_ch_offset_b(app_context_t *a, double v)   { a->staging_cfg.calib.adc.offset_b = (float)v; }
+static void commit_ch_interval(app_context_t *a, double v)   { a->staging_cfg.sample_interval_ms = (uint16_t)v; }
+static void commit_log_interval(app_context_t *a, double v)  { a->logging_interval_ms = (uint16_t)v; }
+static void commit_cloud_port(app_context_t *a, double v)    { a->staging_cloud_cfg.broker_port = (uint16_t)v; }
+static void commit_cloud_interval(app_context_t *a, double v){ a->staging_cloud_cfg.uplink_interval_s = (uint16_t)v; }
+static void commit_alarm_high(app_context_t *a, double v)    { a->staging_cfg.alarm_high = (float)v; }
+static void commit_alarm_low(app_context_t *a, double v)     { a->staging_cfg.alarm_low = (float)v; }
+static void commit_alarm_hyst(app_context_t *a, double v)    { a->staging_cfg.alarm_hysteresis = (float)v; }
+static void commit_alarm_debounce(app_context_t *a, double v){ a->alarm_debounce_s = (uint16_t)v; }
+
+static const param_desc_t s_param_table[] = {
+    /* Enum parameters */
+    { EDIT_TARGET_CH_ENABLED,       "Kich hoat Kenh",      s_enable_opts,      ENABLE_OPTS_COUNT,      NULL,          false, true,  true,  commit_ch_enabled },
+    { EDIT_TARGET_CH_MODE,          "Che do giao tiep",    s_mode_opts,        MODE_OPTS_COUNT,        NULL,          false, true,  true,  commit_ch_mode },
+    { EDIT_TARGET_CH_METRIC,        "Dai luong do",        s_metric_opts,      METRIC_OPTS_COUNT,      NULL,          false, true,  true,  commit_ch_metric },
+    { EDIT_TARGET_CH_UNIT,          "Don vi do",           s_unit_opts,        UNIT_OPTS_COUNT,        NULL,          false, true,  true,  commit_ch_unit },
+    { EDIT_TARGET_LOG_ENABLE,       "Ghi du lieu Log",     s_enable_opts,      ENABLE_OPTS_COUNT,      NULL,          false, false, true,  commit_log_enable },
+    { EDIT_TARGET_RS485_BAUD,       "Baudrate Modbus",     s_baud_opts,        BAUD_OPTS_COUNT,        NULL,          false, false, true,  NULL },
+    { EDIT_TARGET_CLOUD_PROTO,      "Giao thuc Cloud",     s_cloud_proto_opts, CLOUD_PROTO_OPTS_COUNT, NULL,          false, false, true,  commit_cloud_proto },
+    { EDIT_TARGET_ALARM_CHANNEL,    "Chon kenh cai dat",   s_ch_select_opts,   CH_SELECT_OPTS_COUNT,   NULL,          false, false, false, commit_alarm_channel },
+    { EDIT_TARGET_ALARM_LOOP_BREAK, "Dut vong 4-20mA",     s_enable_opts,      ENABLE_OPTS_COUNT,      NULL,          false, false, true,  NULL },
+    { EDIT_TARGET_ESP32_BAUD,       "Baud UART ESP32",     s_esp32_baud_opts,  ESP32_BAUD_OPTS_COUNT,  NULL,          false, false, true,  NULL },
+    { EDIT_TARGET_SYS_SCREENSAVER,  "Tat den man hinh",    s_screensaver_opts, SCREENSAVER_OPTS_COUNT, NULL,          false, false, true,  commit_sys_screensaver },
+    /* Numeric / String parameters */
+    { EDIT_TARGET_CH_SCALE_A,       "He so Scale A",       NULL, 0, "",            false, true,  true, commit_ch_scale_a },
+    { EDIT_TARGET_CH_OFFSET_B,      "Do lech Offset B",    NULL, 0, "",            false, true,  true, commit_ch_offset_b },
+    { EDIT_TARGET_CH_INTERVAL,      "Chu ky doc kenh",     NULL, 0, "ms",          false, true,  true, commit_ch_interval },
+    { EDIT_TARGET_LOG_INTERVAL,     "Chu ky ghi log",      NULL, 0, "ms",          false, false, true, commit_log_interval },
+    { EDIT_TARGET_SYS_PIN,          "DOI MA PIN MOI",      NULL, 0, "(4-6 so)",    false, false, true, NULL },
+    { EDIT_TARGET_CLOUD_HOST,       "Broker Host/IP",      NULL, 0, "(IP/Domain)", false, false, true, NULL },
+    { EDIT_TARGET_CLOUD_PORT,       "Cong Server (Port)",  NULL, 0, "Port",        false, false, true, commit_cloud_port },
+    { EDIT_TARGET_CLOUD_INTERVAL,   "Chu ky Uplink",       NULL, 0, "s",           false, false, true, commit_cloud_interval },
+    { EDIT_TARGET_ALARM_HIGH,       "Nguong cao (High)",   NULL, 0, NULL,          true,  true,  true, commit_alarm_high },
+    { EDIT_TARGET_ALARM_LOW,        "Nguong thap (Low)",   NULL, 0, NULL,          true,  true,  true, commit_alarm_low },
+    { EDIT_TARGET_ALARM_HYST,       "Do tre Hysteresis",   NULL, 0, NULL,          true,  true,  true, commit_alarm_hyst },
+    { EDIT_TARGET_ALARM_DEBOUNCE,   "Thoi gian chong doi", NULL, 0, "s",           false, false, true, commit_alarm_debounce },
+};
+
+static const param_desc_t *find_param_desc(edit_target_t target)
+{
+    for (size_t i = 0; i < (sizeof(s_param_table) / sizeof(s_param_table[0])); i++) {
+        if (s_param_table[i].target == target) {
+            return &s_param_table[i];
+        }
+    }
+    return NULL;
+}
+
 /* ========================================================================= */
 /* BỘ VẼ GIAO DIỆN THEO CỜ BẨN (DIRTY FLAG RENDER DISPATCHER)                */
 /* ========================================================================= */
@@ -554,7 +745,15 @@ static void render_current_screen(app_context_t *app)
 
     case FSM_STATE_AUTH_LOGIN:
     {
-        bsp_lcd_show_auth_screen(app->input_buffer, '\0', true);
+        uint32_t now_ms = k_uptime_get_32();
+        if (now_ms < app->auth_lockout_until_tick) {
+            uint32_t rem_sec = (app->auth_lockout_until_tick - now_ms + 999) / 1000;
+            char lockout_buf[32];
+            snprintf(lockout_buf, sizeof(lockout_buf), "KHOA! CHO %us", rem_sec);
+            bsp_lcd_show_auth_screen(lockout_buf, '\0', false);
+        } else {
+            bsp_lcd_show_auth_screen(app->input_buffer, '\0', true);
+        }
         break;
     }
 
@@ -588,8 +787,12 @@ static void render_current_screen(app_context_t *app)
             bsp_lcd_show_menu("COMMUNICATION", s_comm_items, COMM_COUNT, app->submenu_selected_idx);
             break;
         case SUBMENU_ALARM_THRESHOLD:
-            bsp_lcd_show_menu("ALARM & THRESHOLD", s_alarm_items, ALARM_COUNT, app->submenu_selected_idx);
+        {
+            char title[32];
+            snprintf(title, sizeof(title), "ALARM & THRESHOLD (CH%u)", app->selected_channel_id);
+            bsp_lcd_show_menu(title, s_alarm_items, ALARM_COUNT, app->submenu_selected_idx);
             break;
+        }
         case SUBMENU_SYSTEM_RTC:
             bsp_lcd_show_menu("SYSTEM & RTC", s_sys_items, SYS_COUNT, app->submenu_selected_idx);
             break;
@@ -601,73 +804,25 @@ static void render_current_screen(app_context_t *app)
 
     case FSM_STATE_EDIT_ENUM:
     {
-        const char *name = "";
-        const char *opt = "";
-        uint8_t total = 1;
-
-        switch (app->edit_target)
-        {
-        case EDIT_TARGET_CH_ENABLED:
-            name = "Kich hoat Kenh";
-            total = ENABLE_OPTS_COUNT;
-            opt = s_enable_opts[app->edit_enum_idx % total];
-            break;
-        case EDIT_TARGET_CH_MODE:
-            name = "Che do giao tiep";
-            total = MODE_OPTS_COUNT;
-            opt = s_mode_opts[app->edit_enum_idx % total];
-            break;
-        case EDIT_TARGET_CH_METRIC:
-            name = "Dai luong do";
-            total = METRIC_OPTS_COUNT;
-            opt = s_metric_opts[app->edit_enum_idx % total];
-            break;
-        case EDIT_TARGET_CH_UNIT:
-            name = "Don vi do";
-            total = UNIT_OPTS_COUNT;
-            opt = s_unit_opts[app->edit_enum_idx % total];
-            break;
-        case EDIT_TARGET_LOG_ENABLE:
-            name = "Ghi du lieu Log";
-            total = ENABLE_OPTS_COUNT;
-            opt = s_enable_opts[app->edit_enum_idx % total];
-            break;
-        case EDIT_TARGET_RS485_BAUD:
-            name = "Baudrate Modbus";
-            total = BAUD_OPTS_COUNT;
-            opt = s_baud_opts[app->edit_enum_idx % total];
-            break;
-        default:
-            break;
+        const param_desc_t *desc = find_param_desc(app->edit_target);
+        if (desc != NULL && desc->options != NULL && desc->option_count > 0) {
+            const char *opt = desc->options[app->edit_enum_idx % desc->option_count];
+            bsp_lcd_show_edit_enum(desc->label, opt, app->edit_enum_idx, desc->option_count);
         }
-        bsp_lcd_show_edit_enum(name, opt, app->edit_enum_idx, total);
         break;
     }
 
     case FSM_STATE_EDIT_NUMERIC:
     {
-        const char *name = "";
+        const param_desc_t *desc = find_param_desc(app->edit_target);
+        const char *name = (desc != NULL) ? desc->label : "";
         const char *unit = "";
-        switch (app->edit_target)
-        {
-        case EDIT_TARGET_CH_SCALE_A:
-            name = "He so Scale A";
-            unit = "";
-            break;
-        case EDIT_TARGET_CH_OFFSET_B:
-            name = "Do lech Offset B";
-            unit = "";
-            break;
-        case EDIT_TARGET_CH_INTERVAL:
-            name = "Chu ky doc kenh";
-            unit = "ms";
-            break;
-        case EDIT_TARGET_LOG_INTERVAL:
-            name = "Chu ky ghi log";
-            unit = "ms";
-            break;
-        default:
-            break;
+        if (desc != NULL) {
+            if (desc->use_ch_unit) {
+                unit = s_unit_opts[(app->staging_cfg.unit_type < UNIT_OPTS_COUNT) ? app->staging_cfg.unit_type : 0];
+            } else if (desc->unit != NULL) {
+                unit = desc->unit;
+            }
         }
         bsp_lcd_show_edit_numeric(name, app->input_buffer, unit);
         break;
@@ -729,7 +884,7 @@ static void on_keypad_preview_handler(char preview_char, uint8_t cursor_pos, voi
     if (app == NULL) return;
 
     if (app->state == FSM_STATE_AUTH_LOGIN) {
-        bsp_lcd_show_auth_screen(app->input_buffer, preview_char, true);
+        bsp_lcd_show_auth_screen(app->input_buffer, preview_char, false);
     }
 }
 
@@ -784,6 +939,9 @@ static void on_keypad_nav_handler(keypad_key_t key, button_event_t evt, void *us
         /* Phím ENTER: Vào màn hình đăng nhập PIN */
         else if (key == KEYPAD_KEY_ENTER)
         {
+            if (app->channel_mgr != NULL) {
+                channel_manager_set_save_lock(app->channel_mgr, true);
+            }
             app->prev_state = app->state;
             app->state = FSM_STATE_AUTH_LOGIN;
             memset(app->input_buffer, 0, sizeof(app->input_buffer));
@@ -796,18 +954,39 @@ static void on_keypad_nav_handler(keypad_key_t key, button_event_t evt, void *us
 
     case FSM_STATE_AUTH_LOGIN:
     {
+        uint32_t now_ms = k_uptime_get_32();
         if (key == KEYPAD_KEY_BACK)
         {
             keypad_multitap_abort(&app->keypad);
             keypad_multitap_set_mode(&app->keypad, KEYPAD_MODE_NAV);
+            if (app->channel_mgr != NULL) {
+                channel_manager_set_save_lock(app->channel_mgr, false);
+            }
             app->state = FSM_STATE_HOME_DASHBOARD;
             app->ui_dirty = true;
+            break;
         }
-        else if (key == KEYPAD_KEY_ENTER)
+
+        /* Khóa cứng bàn phím nếu đang trong thời gian Lockout 30s chống Brute-force */
+        if (now_ms < app->auth_lockout_until_tick)
         {
-            /* Kiểm tra mã PIN (mặc định "1234" hoặc >= 4 ký tự) */
-            if (strcmp(app->input_buffer, "1234") == 0 || strlen(app->input_buffer) >= 4)
+            app->ui_dirty = true;
+            break;
+        }
+
+        if (key == KEYPAD_KEY_ENTER)
+        {
+            char current_pin[8] = {0};
+            if (app->channel_mgr != NULL) {
+                channel_manager_get_pin(app->channel_mgr, current_pin, sizeof(current_pin));
+            } else {
+                strcpy(current_pin, "1234");
+            }
+
+            /* Xác thực mã PIN chính xác từ Flash */
+            if (strlen(app->input_buffer) >= 4 && strcmp(app->input_buffer, current_pin) == 0)
             {
+                app->auth_failed_attempts = 0;
                 app->state = FSM_STATE_MAIN_MENU;
                 s_main_menu_selected_idx = 0;
                 keypad_multitap_set_mode(&app->keypad, KEYPAD_MODE_NAV);
@@ -815,9 +994,21 @@ static void on_keypad_nav_handler(keypad_key_t key, button_event_t evt, void *us
             }
             else
             {
+                app->auth_failed_attempts++;
                 memset(app->input_buffer, 0, sizeof(app->input_buffer));
                 keypad_multitap_bind_buffer(&app->keypad, app->input_buffer, sizeof(app->input_buffer));
-                bsp_lcd_show_auth_screen("SAI MA PIN!", '\0', false);
+
+                if (app->auth_failed_attempts >= 3)
+                {
+                    app->auth_lockout_until_tick = now_ms + 30000;
+                    bsp_lcd_show_auth_screen("KHOA 30S: SAI 3 LAN!", '\0', false);
+                }
+                else
+                {
+                    char err_msg[32];
+                    snprintf(err_msg, sizeof(err_msg), "SAI PIN! (%u/3)", app->auth_failed_attempts);
+                    bsp_lcd_show_auth_screen(err_msg, '\0', false);
+                }
             }
         }
         break;
@@ -840,6 +1031,9 @@ static void on_keypad_nav_handler(keypad_key_t key, button_event_t evt, void *us
             if (app->config_dirty) {
                 app->state = FSM_STATE_SAVE_CONFIRM;
             } else {
+                if (app->channel_mgr != NULL) {
+                    channel_manager_set_save_lock(app->channel_mgr, false);
+                }
                 app->state = FSM_STATE_HOME_DASHBOARD;
             }
             app->ui_dirty = true;
@@ -871,6 +1065,12 @@ static void on_keypad_nav_handler(keypad_key_t key, button_event_t evt, void *us
             case 4: /* Alarm & Threshold */
                 app->active_submenu = SUBMENU_ALARM_THRESHOLD;
                 app->submenu_selected_idx = 0;
+                if (app->selected_channel_id == 0) {
+                    app->selected_channel_id = 1;
+                }
+                if (app->channel_mgr != NULL) {
+                    channel_manager_get_channel_config(app->channel_mgr, app->selected_channel_id, &app->staging_cfg);
+                }
                 app->state = FSM_STATE_SUBMENU_LIST;
                 break;
             case 5: /* System & RTC */
@@ -1005,18 +1205,121 @@ static void on_keypad_nav_handler(keypad_key_t key, button_event_t evt, void *us
                 }
                 app->ui_dirty = true;
             }
+            else if (app->active_submenu == SUBMENU_CLOUD_UPLINK)
+            {
+                switch (app->submenu_selected_idx)
+                {
+                case 0: /* Protocol */
+                    app->edit_target = EDIT_TARGET_CLOUD_PROTO;
+                    app->edit_enum_idx = app->staging_cloud_cfg.protocol;
+                    app->state = FSM_STATE_EDIT_ENUM;
+                    break;
+                case 1: /* Broker Host/IP */
+                    app->edit_target = EDIT_TARGET_CLOUD_HOST;
+                    strncpy(app->input_buffer, app->staging_cloud_cfg.broker_host, sizeof(app->input_buffer) - 1);
+                    app->input_buffer[sizeof(app->input_buffer) - 1] = '\0';
+                    keypad_multitap_bind_buffer(&app->keypad, app->input_buffer, sizeof(app->input_buffer));
+                    keypad_multitap_set_mode(&app->keypad, KEYPAD_MODE_TEXT_LOWER);
+                    app->state = FSM_STATE_EDIT_NUMERIC;
+                    break;
+                case 2: /* Port */
+                    app->edit_target = EDIT_TARGET_CLOUD_PORT;
+                    snprintf(app->input_buffer, sizeof(app->input_buffer), "%u", app->staging_cloud_cfg.broker_port);
+                    keypad_multitap_bind_buffer(&app->keypad, app->input_buffer, sizeof(app->input_buffer));
+                    keypad_multitap_set_mode(&app->keypad, KEYPAD_MODE_NUMERIC);
+                    app->state = FSM_STATE_EDIT_NUMERIC;
+                    break;
+                case 3: /* Uplink Interval */
+                    app->edit_target = EDIT_TARGET_CLOUD_INTERVAL;
+                    snprintf(app->input_buffer, sizeof(app->input_buffer), "%u", app->staging_cloud_cfg.uplink_interval_s);
+                    keypad_multitap_bind_buffer(&app->keypad, app->input_buffer, sizeof(app->input_buffer));
+                    keypad_multitap_set_mode(&app->keypad, KEYPAD_MODE_NUMERIC);
+                    app->state = FSM_STATE_EDIT_NUMERIC;
+                    break;
+                default:
+                    break;
+                }
+                app->ui_dirty = true;
+            }
+            else if (app->active_submenu == SUBMENU_ALARM_THRESHOLD)
+            {
+                switch (app->submenu_selected_idx)
+                {
+                case 0: /* Chọn kênh cài đặt */
+                    app->edit_target = EDIT_TARGET_ALARM_CHANNEL;
+                    app->edit_enum_idx = (app->selected_channel_id > 0) ? (app->selected_channel_id - 1) : 0;
+                    app->state = FSM_STATE_EDIT_ENUM;
+                    break;
+                case 1: /* Alarm High */
+                    app->edit_target = EDIT_TARGET_ALARM_HIGH;
+                    snprintf(app->input_buffer, sizeof(app->input_buffer), "%.2f", (double)app->staging_cfg.alarm_high);
+                    keypad_multitap_bind_buffer(&app->keypad, app->input_buffer, sizeof(app->input_buffer));
+                    keypad_multitap_set_mode(&app->keypad, KEYPAD_MODE_NUMERIC);
+                    app->state = FSM_STATE_EDIT_NUMERIC;
+                    break;
+                case 2: /* Alarm Low */
+                    app->edit_target = EDIT_TARGET_ALARM_LOW;
+                    snprintf(app->input_buffer, sizeof(app->input_buffer), "%.2f", (double)app->staging_cfg.alarm_low);
+                    keypad_multitap_bind_buffer(&app->keypad, app->input_buffer, sizeof(app->input_buffer));
+                    keypad_multitap_set_mode(&app->keypad, KEYPAD_MODE_NUMERIC);
+                    app->state = FSM_STATE_EDIT_NUMERIC;
+                    break;
+                case 3: /* Hysteresis */
+                    app->edit_target = EDIT_TARGET_ALARM_HYST;
+                    snprintf(app->input_buffer, sizeof(app->input_buffer), "%.2f", (double)app->staging_cfg.alarm_hysteresis);
+                    keypad_multitap_bind_buffer(&app->keypad, app->input_buffer, sizeof(app->input_buffer));
+                    keypad_multitap_set_mode(&app->keypad, KEYPAD_MODE_NUMERIC);
+                    app->state = FSM_STATE_EDIT_NUMERIC;
+                    break;
+                case 4: /* Debounce Time (s) */
+                    app->edit_target = EDIT_TARGET_ALARM_DEBOUNCE;
+                    snprintf(app->input_buffer, sizeof(app->input_buffer), "%u", app->alarm_debounce_s);
+                    keypad_multitap_bind_buffer(&app->keypad, app->input_buffer, sizeof(app->input_buffer));
+                    keypad_multitap_set_mode(&app->keypad, KEYPAD_MODE_NUMERIC);
+                    app->state = FSM_STATE_EDIT_NUMERIC;
+                    break;
+                case 5: /* Loop break detect */
+                    app->edit_target = EDIT_TARGET_ALARM_LOOP_BREAK;
+                    app->edit_enum_idx = 1;
+                    app->state = FSM_STATE_EDIT_ENUM;
+                    break;
+                default:
+                    break;
+                }
+                app->ui_dirty = true;
+            }
             else if (app->active_submenu == SUBMENU_COMMUNICATION)
             {
                 if (app->submenu_selected_idx == 0) {
                     app->edit_target = EDIT_TARGET_RS485_BAUD;
                     app->edit_enum_idx = 0; /* Default 9600 */
                     app->state = FSM_STATE_EDIT_ENUM;
-                    app->ui_dirty = true;
+                } else if (app->submenu_selected_idx == 1) {
+                    app->edit_target = EDIT_TARGET_ESP32_BAUD;
+                    app->edit_enum_idx = 1; /* Default 115200 */
+                    app->state = FSM_STATE_EDIT_ENUM;
                 }
+                app->ui_dirty = true;
             }
             else if (app->active_submenu == SUBMENU_SYSTEM_RTC)
             {
-                if (app->submenu_selected_idx == 2) {
+                if (app->submenu_selected_idx == 0) {
+                    /* Đổi mã PIN hệ thống */
+                    app->edit_target = EDIT_TARGET_SYS_PIN;
+                    memset(app->input_buffer, 0, sizeof(app->input_buffer));
+                    keypad_multitap_bind_buffer(&app->keypad, app->input_buffer, sizeof(app->input_buffer));
+                    keypad_multitap_set_mode(&app->keypad, KEYPAD_MODE_NUMERIC);
+                    app->state = FSM_STATE_EDIT_NUMERIC;
+                    app->ui_dirty = true;
+                }
+                else if (app->submenu_selected_idx == 1) {
+                    /* Cài đặt thời gian tắt đèn nền (Screensaver Timeout) */
+                    app->edit_target = EDIT_TARGET_SYS_SCREENSAVER;
+                    app->edit_enum_idx = (app->screensaver_timeout_s == 60) ? 0 : (app->screensaver_timeout_s == 300) ? 1 : (app->screensaver_timeout_s == 600) ? 2 : 3;
+                    app->state = FSM_STATE_EDIT_ENUM;
+                    app->ui_dirty = true;
+                }
+                else if (app->submenu_selected_idx == 2) {
                     /* Reboot MCU */
                     k_msleep(50);
                     sys_reboot(SYS_REBOOT_COLD);
@@ -1028,27 +1331,8 @@ static void on_keypad_nav_handler(keypad_key_t key, button_event_t evt, void *us
 
     case FSM_STATE_EDIT_ENUM:
     {
-        uint8_t total_opts = 1;
-        switch (app->edit_target) {
-        case EDIT_TARGET_CH_ENABLED:
-        case EDIT_TARGET_LOG_ENABLE:
-            total_opts = ENABLE_OPTS_COUNT;
-            break;
-        case EDIT_TARGET_CH_MODE:
-            total_opts = MODE_OPTS_COUNT;
-            break;
-        case EDIT_TARGET_CH_METRIC:
-            total_opts = METRIC_OPTS_COUNT;
-            break;
-        case EDIT_TARGET_CH_UNIT:
-            total_opts = UNIT_OPTS_COUNT;
-            break;
-        case EDIT_TARGET_RS485_BAUD:
-            total_opts = BAUD_OPTS_COUNT;
-            break;
-        default:
-            break;
-        }
+        const param_desc_t *desc = find_param_desc(app->edit_target);
+        uint8_t total_opts = (desc != NULL && desc->option_count > 0) ? desc->option_count : 1;
 
         if (key == KEYPAD_KEY_UP)
         {
@@ -1067,35 +1351,17 @@ static void on_keypad_nav_handler(keypad_key_t key, button_event_t evt, void *us
         }
         else if (key == KEYPAD_KEY_ENTER)
         {
-            /* Áp dụng giá trị sửa đổi */
-            switch (app->edit_target)
-            {
-            case EDIT_TARGET_CH_ENABLED:
-                app->staging_cfg.is_enabled = app->edit_enum_idx;
-                break;
-            case EDIT_TARGET_CH_MODE:
-                app->staging_cfg.interface_mode = app->edit_enum_idx;
-                break;
-            case EDIT_TARGET_CH_METRIC:
-                app->staging_cfg.metric_type = app->edit_enum_idx;
-                break;
-            case EDIT_TARGET_CH_UNIT:
-                app->staging_cfg.unit_type = app->edit_enum_idx;
-                break;
-            case EDIT_TARGET_LOG_ENABLE:
-                app->logging_enabled = (app->edit_enum_idx != 0);
-                break;
-            default:
-                break;
-            }
-
-            if (app->edit_target >= EDIT_TARGET_CH_ENABLED && app->edit_target <= EDIT_TARGET_CH_INTERVAL) {
-                if (app->channel_mgr != NULL) {
+            if (desc != NULL) {
+                if (desc->commit_fn != NULL) {
+                    desc->commit_fn(app, 0.0);
+                }
+                if (desc->sync_channel_mgr && app->channel_mgr != NULL) {
                     channel_manager_configure(app->channel_mgr, &app->staging_cfg, NULL, NULL);
                 }
+                if (desc->sets_dirty) {
+                    app->config_dirty = true;
+                }
             }
-
-            app->config_dirty = true;
             app->state = FSM_STATE_SUBMENU_LIST;
             app->ui_dirty = true;
         }
@@ -1113,28 +1379,44 @@ static void on_keypad_nav_handler(keypad_key_t key, button_event_t evt, void *us
         }
         else if (key == KEYPAD_KEY_ENTER)
         {
-            double val = strtod(app->input_buffer, NULL);
-            switch (app->edit_target)
+            keypad_multitap_force_commit(&app->keypad);
+
+            if (app->edit_target == EDIT_TARGET_SYS_PIN)
             {
-            case EDIT_TARGET_CH_SCALE_A:
-                app->staging_cfg.calib.adc.scale_a = (float)val;
-                break;
-            case EDIT_TARGET_CH_OFFSET_B:
-                app->staging_cfg.calib.adc.offset_b = (float)val;
-                break;
-            case EDIT_TARGET_CH_INTERVAL:
-                app->staging_cfg.sample_interval_ms = (uint16_t)val;
-                break;
-            case EDIT_TARGET_LOG_INTERVAL:
-                app->logging_interval_ms = (uint16_t)val;
-                break;
-            default:
+                if (strlen(app->input_buffer) >= 4 && strlen(app->input_buffer) <= 6)
+                {
+                    if (app->channel_mgr != NULL) {
+                        channel_manager_set_pin(app->channel_mgr, app->input_buffer);
+                    }
+                    keypad_multitap_set_mode(&app->keypad, KEYPAD_MODE_NAV);
+                    app->state = FSM_STATE_SUBMENU_LIST;
+                    app->ui_dirty = true;
+                }
+                else
+                {
+                    memset(app->input_buffer, 0, sizeof(app->input_buffer));
+                    keypad_multitap_bind_buffer(&app->keypad, app->input_buffer, sizeof(app->input_buffer));
+                    app->ui_dirty = true;
+                }
                 break;
             }
 
-            if (app->edit_target >= EDIT_TARGET_CH_ENABLED && app->edit_target <= EDIT_TARGET_CH_INTERVAL) {
-                if (app->channel_mgr != NULL) {
-                    channel_manager_configure(app->channel_mgr, &app->staging_cfg, NULL, NULL);
+            if (app->edit_target == EDIT_TARGET_CLOUD_HOST)
+            {
+                strncpy(app->staging_cloud_cfg.broker_host, app->input_buffer, sizeof(app->staging_cloud_cfg.broker_host) - 1);
+                app->staging_cloud_cfg.broker_host[sizeof(app->staging_cloud_cfg.broker_host) - 1] = '\0';
+            }
+            else
+            {
+                double val = strtod(app->input_buffer, NULL);
+                const param_desc_t *desc = find_param_desc(app->edit_target);
+                if (desc != NULL) {
+                    if (desc->commit_fn != NULL) {
+                        desc->commit_fn(app, val);
+                    }
+                    if (desc->sync_channel_mgr && app->channel_mgr != NULL) {
+                        channel_manager_configure(app->channel_mgr, &app->staging_cfg, NULL, NULL);
+                    }
                 }
             }
 
@@ -1152,15 +1434,33 @@ static void on_keypad_nav_handler(keypad_key_t key, button_event_t evt, void *us
         {
             /* Ghi Flash qua Rolling Slot của Channel Manager */
             if (app->channel_mgr != NULL) {
+                channel_manager_set_cloud_config(app->channel_mgr, &app->staging_cloud_cfg);
+                channel_manager_set_alarm_debounce(app->channel_mgr, app->alarm_debounce_s);
+                channel_manager_set_screensaver_timeout(app->channel_mgr, app->screensaver_timeout_s);
+                channel_manager_set_save_lock(app->channel_mgr, false);
                 channel_manager_flush_nvs(app->channel_mgr);
             }
+
+            /* Đồng bộ cấu hình Cloud sang ESP32 Gateway qua UART */
+            comm_payload_cloud_config_t cloud_packet;
+            memset(&cloud_packet, 0, sizeof(cloud_packet));
+            cloud_packet.config = app->staging_cloud_cfg;
+            app_send_uart_response(app, COMM_CMD_SET_CLOUD_CONFIG, 0, &cloud_packet, sizeof(cloud_packet));
+
             app->config_dirty = false;
             app->state = FSM_STATE_HOME_DASHBOARD;
             app->ui_dirty = true;
         }
         else if (key == KEYPAD_KEY_BACK)
         {
-            /* Hủy thay đổi */
+            /* Hủy thay đổi: Khôi phục toàn bộ trạng thái RAM từ Flash */
+            if (app->channel_mgr != NULL) {
+                channel_manager_restore_from_flash(app->channel_mgr);
+                channel_manager_set_save_lock(app->channel_mgr, false);
+                channel_manager_get_cloud_config(app->channel_mgr, &app->staging_cloud_cfg);
+                channel_manager_get_alarm_debounce(app->channel_mgr, &app->alarm_debounce_s);
+                channel_manager_get_screensaver_timeout(app->channel_mgr, &app->screensaver_timeout_s);
+            }
             app->config_dirty = false;
             app->state = FSM_STATE_HOME_DASHBOARD;
             app->ui_dirty = true;
@@ -1192,6 +1492,11 @@ static void on_keypad_nav_handler(keypad_key_t key, button_event_t evt, void *us
     {
         if (key == KEYPAD_KEY_ENTER || key == KEYPAD_KEY_BACK)
         {
+            uint16_t active_codes[8];
+            uint8_t count = fault_manager_get_list(app->fault_mgr, active_codes, 8);
+            app->last_active_critical_fault = (count > 0) ? active_codes[0] : FAULT_NONE;
+            app->alarm_acknowledged = true;
+            app->alarm_ack_timestamp_ms = k_uptime_get_32();
             app->state = FSM_STATE_HOME_DASHBOARD;
             app->ui_dirty = true;
         }
@@ -1279,6 +1584,21 @@ void app_init(app_context_t *app, const app_dependencies_t *deps)
     app->ui_dirty = true;
     app->last_user_activity_tick = 0;
 
+    /* Nạp cấu hình Cloud, Alarm Debounce, Screensaver từ Channel Manager */
+    if (app->channel_mgr != NULL) {
+        channel_manager_get_cloud_config(app->channel_mgr, &app->staging_cloud_cfg);
+        channel_manager_get_alarm_debounce(app->channel_mgr, &app->alarm_debounce_s);
+        channel_manager_get_screensaver_timeout(app->channel_mgr, &app->screensaver_timeout_s);
+    } else {
+        memset(&app->staging_cloud_cfg, 0, sizeof(app->staging_cloud_cfg));
+        app->staging_cloud_cfg.protocol = CLOUD_PROTO_MQTT;
+        strncpy(app->staging_cloud_cfg.broker_host, "broker.emqx.io", sizeof(app->staging_cloud_cfg.broker_host) - 1);
+        app->staging_cloud_cfg.broker_port = 1883;
+        app->staging_cloud_cfg.uplink_interval_s = 10;
+        app->alarm_debounce_s = 3;
+        app->screensaver_timeout_s = 300;
+    }
+
     /* Khởi tạo Button Manager trực tiếp với driver 74HC165 */
     button_manager_init(&app->button_mgr,
                         &s_button_ops,
@@ -1304,6 +1624,12 @@ void app_init(app_context_t *app, const app_dependencies_t *deps)
     comm_parser_init(&app->uart_parser, on_uart_packet_received, app);
 
     /* Khởi tạo Màn hình LCD và hiển thị Boot Screen */
+    app->auth_failed_attempts = 0;
+    app->auth_lockout_until_tick = 0;
+    app->alarm_acknowledged = false;
+    app->alarm_ack_timestamp_ms = 0;
+    app->alarm_snooze_duration_ms = 60000;
+    app->last_active_critical_fault = FAULT_NONE;
     lcd_init();
     bsp_lcd_show_boot_screen("DATALOGGER BKIT", "v1.0.0");
 }
@@ -1328,13 +1654,22 @@ void app_run_step(app_context_t *app, uint32_t current_tick_ms)
     /* 3. BẢO VỆ TOÀN CỤC (GLOBAL GUARDS) */
     if (app->state != FSM_STATE_INIT)
     {
-        /* Inactivity Timeout (60s) trong chế độ Menu/Edit -> Tự động out về HOME */
+        /* Inactivity Timeout (60s) trong chế độ Menu/Edit -> Tự động out về HOME và rollback Flash */
         if (app->state >= FSM_STATE_AUTH_LOGIN && app->state <= FSM_STATE_SAVE_CONFIRM)
         {
             if (current_tick_ms - app->last_user_activity_tick >= 60000)
             {
                 keypad_multitap_abort(&app->keypad);
                 keypad_multitap_set_mode(&app->keypad, KEYPAD_MODE_NAV);
+                if (app->config_dirty && app->channel_mgr != NULL) {
+                    channel_manager_restore_from_flash(app->channel_mgr);
+                    channel_manager_get_cloud_config(app->channel_mgr, &app->staging_cloud_cfg);
+                    channel_manager_get_alarm_debounce(app->channel_mgr, &app->alarm_debounce_s);
+                    channel_manager_get_screensaver_timeout(app->channel_mgr, &app->screensaver_timeout_s);
+                }
+                if (app->channel_mgr != NULL) {
+                    channel_manager_set_save_lock(app->channel_mgr, false);
+                }
                 app->config_dirty = false;
                 app->state = FSM_STATE_HOME_DASHBOARD;
                 app->ui_dirty = true;
@@ -1357,10 +1692,11 @@ void app_run_step(app_context_t *app, uint32_t current_tick_ms)
             }
         }
 
-        /* Screensaver Timer (5 phút = 300.000ms không thao tác -> Tắt đèn nền) */
-        if (app->state != FSM_STATE_SCREENSAVER_SLEEP)
+        /* Screensaver Timer (Theo screensaver_timeout_s, nếu = 0 nghĩa là LUON SANG) */
+        if (app->state != FSM_STATE_SCREENSAVER_SLEEP && app->screensaver_timeout_s > 0)
         {
-            if (current_tick_ms - app->last_user_activity_tick >= 300000)
+            uint32_t timeout_ms = (uint32_t)app->screensaver_timeout_s * 1000U;
+            if (current_tick_ms - app->last_user_activity_tick >= timeout_ms)
             {
                 app->pre_screensaver_state = app->state;
                 app->state = FSM_STATE_SCREENSAVER_SLEEP;
@@ -1384,6 +1720,30 @@ void app_run_step(app_context_t *app, uint32_t current_tick_ms)
         break;
     }
 
+    case FSM_STATE_AUTH_LOGIN:
+    {
+        if (app->auth_lockout_until_tick > 0)
+        {
+            if (current_tick_ms < app->auth_lockout_until_tick)
+            {
+                if (current_tick_ms - app->last_ui_update_tick >= 1000)
+                {
+                    app->last_ui_update_tick = current_tick_ms;
+                    app->ui_dirty = true;
+                }
+            }
+            else
+            {
+                app->auth_lockout_until_tick = 0;
+                app->auth_failed_attempts = 0;
+                memset(app->input_buffer, 0, sizeof(app->input_buffer));
+                keypad_multitap_bind_buffer(&app->keypad, app->input_buffer, sizeof(app->input_buffer));
+                app->ui_dirty = true;
+            }
+        }
+        break;
+    }
+
     case FSM_STATE_HOME_DASHBOARD:
     {
         /* Chu kỳ cập nhật dữ liệu cảm biến định kỳ */
@@ -1397,12 +1757,26 @@ void app_run_step(app_context_t *app, uint32_t current_tick_ms)
                 channel_manager_check_health(app->channel_mgr);
             }
 
-            /* Kiểm tra lỗi nguy cấp */
+            /* Kiểm tra lỗi nguy cấp - Logic Edge-triggered & Snooze (Task 2.3.7) */
             fault_severity_t max_sev = fault_manager_get_max_severity(app->fault_mgr);
             if (max_sev >= FAULT_SEV_CRITICAL) {
-                app->state = FSM_STATE_ALARM_POPUP;
-                app->last_screen_toggle_tick = current_tick_ms;
-                app->error_toggle_phase = true;
+                uint16_t active_codes[8];
+                uint8_t count = fault_manager_get_list(app->fault_mgr, active_codes, 8);
+                uint16_t current_fault = (count > 0) ? active_codes[0] : FAULT_NONE;
+
+                bool is_new_fault = (current_fault != app->last_active_critical_fault);
+                bool snooze_expired = (app->alarm_acknowledged &&
+                                       (current_tick_ms - app->alarm_ack_timestamp_ms >= app->alarm_snooze_duration_ms));
+
+                if (!app->alarm_acknowledged || is_new_fault || snooze_expired) {
+                    app->state = FSM_STATE_ALARM_POPUP;
+                    app->last_screen_toggle_tick = current_tick_ms;
+                    app->error_toggle_phase = true;
+                }
+            } else {
+                /* Lỗi đã giải trừ hoàn toàn (Auto-clear) */
+                app->alarm_acknowledged = false;
+                app->last_active_critical_fault = FAULT_NONE;
             }
             app->ui_dirty = true;
         }
@@ -1419,6 +1793,8 @@ void app_run_step(app_context_t *app, uint32_t current_tick_ms)
         }
         fault_severity_t max_sev = fault_manager_get_max_severity(app->fault_mgr);
         if (max_sev < FAULT_SEV_CRITICAL) {
+            app->alarm_acknowledged = false;
+            app->last_active_critical_fault = FAULT_NONE;
             app->state = FSM_STATE_HOME_DASHBOARD;
             app->ui_dirty = true;
             break;

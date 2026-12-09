@@ -14,6 +14,7 @@
 _Static_assert(sizeof(channel_calib_params_t) == 12, "Loi padding trong channel_calib_params_t");
 _Static_assert(sizeof(ChannelConfig_t) == 32, "Loi padding trong ChannelConfig_t");
 _Static_assert(sizeof(config_table_header_t) == 12, "Loi padding trong config_table_header_t");
+_Static_assert(sizeof(cloud_config_t) == 40, "Loi padding trong cloud_config_t");
 #endif
 
 const char *sensor_unit_to_str(sensor_unit_t unit)

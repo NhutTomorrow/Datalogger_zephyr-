@@ -36,28 +36,30 @@ Tài liệu theo dõi tổng quan các hạng mục còn thiếu cần hoàn thi
   - [ ] **2.3.1. Quy trình POST tại `FSM_STATE_INIT`**:
     - Chạy Power-On Self-Test kiểm tra phần cứng lúc khởi động: Flash NVS (Sector 11), RTC DS1307/STM32, thẻ nhớ microSD (SPI/SDIO), UART ESP32.
     - Hiển thị trạng thái kiểm tra dạng checklist (OK / FAIL). Chuyển sang trạng thái dừng khẩn cấp (`FATAL_INIT_ERROR`) nếu hỏng Flash/phần cứng cốt lõi thay vì tự động nhảy vào Dashboard.
+    - check version firmware hiện tại
   - [ ] **2.3.2. Màn hình phụ System Telemetry tại `FSM_HOME_DASHBOARD`**:
     - Màn hình phụ hiển thị trạng thái trạm: Điện áp nguồn 24V, dung lượng thẻ nhớ SD còn trống, số lượng bản ghi chưa đẩy lên server.
     - Gán phím chuyển đổi nhanh giữa *Sensor Telemetry View* và *System Telemetry View* (sử dụng phím `*` hoặc `#`).
-  - [ ] **2.3.3. Siết chặt bảo mật mã PIN tại `FSM_AUTH_LOGIN`**:
-    - Quản lý mã PIN động lưu trong Flash (thay vì kiểm tra lỏng `strlen >= 4` như hiện tại).
-    - Bộ đếm số lần nhập sai (`failed_attempts`): Khóa phím tạm thời (Lockout 30s) hoặc tự động đẩy về `HOME_DASHBOARD` khi nhập sai quá 3 lần để chống brute-force.
-    - Tích hợp giao diện "Đổi mã PIN" trong Menu SysteVm.
+  - [x] **2.3.3. Siết chặt bảo mật mã PIN tại `FSM_AUTH_LOGIN`**:
+    - Quản lý mã PIN động lưu trong Flash Rolling Slot (thay vì kiểm tra lỏng `strlen >= 4`). Mã PIN mặc định "1234", hỗ trợ độ dài 4-6 ký tự số.
+    - Bộ đếm số lần nhập sai (`failed_attempts`): Khóa phím tạm thời (Lockout 30s với bộ đếm thời gian hiển thị đếm ngược trên LCD) khi nhập sai quá 3 lần để chống brute-force.
+    - Tích hợp giao diện "Đổi mã PIN hệ thống" trong `SUBMENU_SYSTEM_RTC` mục 0 (`EDIT_TARGET_SYS_PIN`).
+    - Hỗ trợ đổi mã PIN từ xa qua Giọng nói / App di động qua bản tin UART `COMM_CMD_SET_PIN (0x20)` có xác thực mã PIN cũ.
   - [ ] **2.3.4. Cơ chế Cửa sổ trượt (Sliding Viewport) cho Menu List**:
     - Giải quyết lỗi tràn màn hình (Viewport Overflow) khi danh sách $\ge 8$ mục (mở rộng danh sách đủ 18 kênh vật lý).
     - Thêm biến `viewport_start_idx` và tính toán cuộn động (Sliding Window 6 dòng) để con trỏ không bị biến mất khỏi LCD.
-  - [ ] **2.3.5. Kết nối toàn diện các Submenu & Edit Targets còn trống**:
+  - [x] **2.3.5. Kết nối toàn diện các Submenu & Edit Targets còn trống**:
     - `SUBMENU_CLOUD_UPLINK`: Nối luồng chọn Giao thức (`MQTT`/`HTTP`/`WEBSOCKET`), nhập Broker Host/IP, Port, Chu kỳ Uplink.
-    - `SUBMENU_ALARM_THRESHOLD`: Nối luồng cài đặt ngưỡng cảnh báo cao/thấp (`alarm_high`, `alarm_low`), bật/tắt phát hiện đứt vòng 4-20mA.
-    - `SUBMENU_SYSTEM_RTC`: Nối luồng Đổi mã PIN, cài đặt thời gian chờ tắt đèn nền (Screensaver Timeout: 1m, 5m, 10m, Always ON).
-    - `SUBMENU_COMMUNICATION`: Nối luồng chọn Baudrate UART ESP32.
+    - `SUBMENU_ALARM_THRESHOLD`: Nối luồng cài đặt ngưỡng cảnh báo cao/thấp (`alarm_high`, `alarm_low`), độ trễ Hysteresis, thời gian chống dội Debounce, bật/tắt phát hiện đứt vòng 4-20mA.
+    - `SUBMENU_SYSTEM_RTC`: Nối luồng Đổi mã PIN, cài đặt thời gian chờ tắt đèn nền (Screensaver Timeout: 1m, 5m, 10m, Always ON), Cold Reboot.
+    - `SUBMENU_COMMUNICATION`: Nối luồng chọn Baudrate UART ESP32 và Baudrate RS485 Modbus.
     - Hỗ trợ nhập số thực có dấu âm/dương (`+/-` qua phím `#`) và dấu chấm (`.` qua phím `*`) trong `EDIT_NUMERIC`.
-  - [ ] **2.3.6. Vá lỗi kiến trúc: Rollback Desync Bug tại `FSM_STATE_SAVE_CONFIRM`**:
+  - [x] **2.3.6. Vá lỗi kiến trúc: Rollback Desync Bug tại `FSM_STATE_SAVE_CONFIRM`**:
     - Hiện trạng: Khi chỉnh sửa trong `EDIT_ENUM`/`EDIT_NUMERIC`, hàm `channel_manager_configure()` cập nhật trực tiếp vào RAM. Khi người dùng bấm `[BACK]` (Hủy bỏ) ở `SAVE_CONFIRM`, hệ thống chỉ đặt `config_dirty = false` mà không khôi phục RAM $\longrightarrow$ RAM bị lệch pha với Flash.
-    - Giải pháp: Thực hiện cơ chế Staging an toàn (chỉ commit RAM khi xác nhận lưu) hoặc gọi `channel_manager_restore_from_flash()` khi người dùng bấm Hủy bỏ.
-  - [ ] **2.3.7. Vá lỗi kiến trúc: Alarm Popup Trap Loop tại `FSM_STATE_ALARM_POPUP`**:
+    - Giải pháp: Đã hiện thực `channel_manager_restore_from_flash()` khi bấm `[BACK]` hoặc Inactivity Timeout 60s để khôi phục toàn bộ 18 kênh, mã PIN, Cloud, Debounce, Screensaver từ Flash về RAM và tái khởi tạo hardware driver. Thêm cờ `save_lock` chặn hoàn toàn deferred save timer (10s) ghi lén khi người dùng đang ở trong Menu.
+  - [x] **2.3.7. Vá lỗi kiến trúc: Alarm Popup Trap Loop tại `FSM_STATE_ALARM_POPUP`**:
     - Hiện trạng: Kích hoạt Popup đang theo mức (Level-triggered). Khi có lỗi phần cứng liên tục (`max_sev >= FAULT_SEV_CRITICAL`), người dùng bấm ACK thoát ra Dashboard thì đúng 1 giây sau FSM lại tự động nhảy vào Popup $\longrightarrow$ Kẹt vĩnh viễn không thể vào menu.
-    - Giải pháp: Chuyển sang kích hoạt theo sườn (Edge-triggered) kèm cờ `alarm_acknowledged`, dải trễ Hysteresis và Snooze Timer. Chỉ bật lại Popup khi có mã lỗi mới xuất hiện.
+    - Giải pháp: Đã chuyển sang kích hoạt theo sườn (Edge-triggered) kèm cơ chế Snooze Timer 60s (`alarm_acknowledged`, `alarm_ack_timestamp_ms`). Khi người dùng bấm ACK, FSM thoát về Dashboard và giữ yên lặng trong 60s cho cùng mã lỗi, hiển thị icon cảnh báo không che màn hình. Tự động xóa trạng thái ACK khi lỗi được khắc phục (`max_sev < FAULT_SEV_CRITICAL`).
   - [ ] **2.3.8. Màn hình Chẩn đoán chuyên sâu tại `FSM_STATE_DIAGNOSTICS_LIVE`**:
     - Hiển thị trực tiếp giá trị thô (**Raw ADC mV**, **Raw Modbus Register Hex**) song song với giá trị vật lý đã calib để kỹ sư đối soát phần cứng tại chỗ.
   - [ ] **2.3.9. Tích hợp Ngoại vi Còi Buzzer & Đèn Báo**:
@@ -192,6 +194,22 @@ Cơ chế Dirty Flag (Cờ báo bẩn màn hình): Không vẽ lại toàn bộ 
 
 ---
 
+## 5. Tối ưu Kiến trúc & Chuẩn hóa Giao thức TLV (Code Reuse)
+> **Hiện trạng**: Đã chuyển đổi `FSM_STATE_EDIT_ENUM` và `FSM_STATE_EDIT_NUMERIC` sang bảng `s_param_table[]` (Table-Driven). Cần tiếp tục chuẩn hóa giao thức UART sang TLV để loại bỏ 21 struct rời rạc trong `com_protocol.h`.
+
+- [x] **5.1. Table-Driven cho `app_fsm.c` (Phase 1 - Render & Commit)**:
+  - Gom 23+ `EDIT_TARGET_*` vào bảng `s_param_table[]` (`.rodata` trên Flash) với `param_desc_t` và `commit_fn`.
+  - Xóa bỏ 4 khối `switch-case` lặp lại trong `EDIT_ENUM` và `EDIT_NUMERIC`.
+- [ ] **5.2. Chuyển đổi Giao thức UART sang TLV (Type-Length-Value)**:
+  - Định nghĩa 2 lệnh chung `CMD_TLV_SET` / `CMD_TLV_GET` với cấu trúc Payload: `[Scope (1B)] | [Type (1B) | Length (1B) | Value (N bytes)]...`.
+  - Áp dụng Parser 2-pass (Validate-then-Commit) để đảm bảo tính toàn vẹn giao dịch (Atomicity) và Forward Compatibility (bỏ qua `Type` lạ nhờ `Length`).
+  - Thay thế dần các struct cấu hình đơn lẻ trong `com_protocol.h`, đồng bộ với ESP32 AI Gateway.
+- [ ] **5.3. Mở rộng Table-Driven & Tách lớp (Phase 2)**:
+  - Bổ sung `load_fn` vào `param_desc_t` để gộp logic mở Edit từ `SUBMENU_LIST`.
+  - Tách phần vẽ màn hình nghiệp vụ ra khỏi `bsp_lcd_zephyr.c` lên tầng `app/`.
+
+---
+
 ## Bảng theo dõi tiến độ tổng thể
 
 | Hạng mục | Mức độ ưu tiên | Trạng thái | Ghi chú |
@@ -200,3 +218,4 @@ Cơ chế Dirty Flag (Cờ báo bẩn màn hình): Không vẽ lại toàn bộ 
 | **2. FSM Menu Nút bấm & Popup AI** | **P1 (Quan trọng)** | 🟡 Hoàn thiện Backlog & Vá lỗi | Xong khung FSM + Keypad + Popup AI; đang hoàn thiện Submenus, Viewport & 2 lỗi kiến trúc |
 | **3. Fault Detection & Auto-Healing** | **P1 (Quan trọng)** | 🟡 Đang nghiên cứu | Phân loại lỗi phần cứng vs cảm biến |
 | **4. Ghi Log thẻ microSD** | **P2 (Tính năng)** | 🔴 Chưa bắt đầu | Lưu trữ dữ liệu lịch sử dài hạn |
+| **5. Tối ưu Kiến trúc & Giao thức TLV** | **P1 (Quan trọng)** | 🟡 Đang thực hiện | Xong Table-Driven Phase 1 (`s_param_table[]`); tiếp theo: TLV Protocol |

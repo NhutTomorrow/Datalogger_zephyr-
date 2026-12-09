@@ -71,7 +71,20 @@ typedef enum {
     EDIT_TARGET_CH_INTERVAL,
     EDIT_TARGET_LOG_ENABLE,
     EDIT_TARGET_LOG_INTERVAL,
-    EDIT_TARGET_RS485_BAUD
+    EDIT_TARGET_RS485_BAUD,
+    EDIT_TARGET_SYS_PIN,
+    EDIT_TARGET_CLOUD_PROTO,
+    EDIT_TARGET_CLOUD_HOST,
+    EDIT_TARGET_CLOUD_PORT,
+    EDIT_TARGET_CLOUD_INTERVAL,
+    EDIT_TARGET_ALARM_CHANNEL,
+    EDIT_TARGET_ALARM_HIGH,
+    EDIT_TARGET_ALARM_LOW,
+    EDIT_TARGET_ALARM_HYST,
+    EDIT_TARGET_ALARM_DEBOUNCE,
+    EDIT_TARGET_ALARM_LOOP_BREAK,
+    EDIT_TARGET_ESP32_BAUD,
+    EDIT_TARGET_SYS_SCREENSAVER
 } edit_target_t;
 
 /* ========================================================================= */
@@ -124,6 +137,9 @@ typedef struct {
     edit_target_t     edit_target;
     uint8_t           edit_enum_idx;
     ChannelConfig_t   staging_cfg;
+    cloud_config_t    staging_cloud_cfg;
+    uint16_t          alarm_debounce_s;
+    uint16_t          screensaver_timeout_s;
     bool              config_dirty;
     bool              ui_dirty;
 
@@ -136,6 +152,17 @@ typedef struct {
     uint32_t          last_user_activity_tick;
     fsm_state_t       pre_screensaver_state;
     fsm_state_t       pre_popup_state;
+
+    /* Bảo mật mã PIN & Chống Brute-force */
+    uint8_t           auth_failed_attempts;    /**< Số lần nhập sai liên tiếp */
+    uint32_t          auth_lockout_until_tick; /**< Mốc thời gian khóa bàn phím (ms) */
+
+    /* Quản lý Cảnh báo Edge-triggered & Snooze (Task 2.3.7) */
+    bool              alarm_acknowledged;       /**< true: Đã bấm phím ACK tại ALARM_POPUP */
+    uint32_t          alarm_ack_timestamp_ms;   /**< Mốc thời gian bấm phím ACK */
+    uint32_t alarm_snooze_duration_ms; /**< Thời gian hoãn cảnh báo (mặc
+                                          định 60.000ms = 60s) */
+    uint16_t          last_active_critical_fault;/**< Mã lỗi critical gần nhất đã ACK */
 } app_context_t;
 
 /* ========================================================================= */
