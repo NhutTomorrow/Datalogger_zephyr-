@@ -147,13 +147,13 @@ static const channel_hw_cap_entry_t s_hw_caps[CHANNEL_MAX_COUNT] = {
         .port_name          = "PB10/PB11",
         .description        = "I2C2 Bus Header P10 (Pins 5, 7)"
     },
-    /* CH_18: PC6/PC7 - USART6 */
+    /* CH_18: PC6/PC7 - USART6 (Khóa cứng: dành riêng cho liên kết ESP32 Gateway) */
     {
         .channel_id         = 18,
-        .supported_modes_bm = MODE_BM(MODE_DISABLED) | MODE_BM(MODE_UART),
+        .supported_modes_bm = MODE_BM(MODE_DISABLED),
         .conflict_group     = CONFLICT_GROUP_NONE,
         .port_name          = "PC6/PC7",
-        .description        = "UART Port (USART6)"
+        .description        = "Reserved ESP32 Gateway Link (USART6)"
     }
 };
 

@@ -302,8 +302,8 @@ Ví dụ cảm biến nhiệt-ẩm XY-MD02 / SHT20 RS485 (thông dụng): slave 
 - `0x13`: chờ `0x93` tối đa **65 s**. Không gửi proposal mới khi proposal cũ đang chờ (proposal mới sẽ **ghi đè** proposal cũ).
 
 ### 7.4. Lưu trữ
-- `0x10` cập nhật RAM ngay, Flash được ghi trễ (deferred write). Gửi `0x17` để ghi ngay. Mất điện trước khi ghi ⇒ mất cấu hình.
-- `0x13` khi người dùng chấp nhận ⇒ firmware **tự flush** Flash.
+- Mọi lệnh cấu hình (`0x10`, `0x11`, `0x13` sau khi người dùng chấp nhận, `0x05`, `0x20`, `0x21`, và Menu LCD) đều cập nhật **RAM ngay** và đặt lại bộ đếm hoãn ghi **Flash 100 s** (nếu trong 100 s không có thay đổi cấu hình nào khác thì firmware tự động ghi 1 slot vào Sector 11).
+- Gửi `0x17 FLUSH_CONFIG_NVS` nếu cần ép ghi Flash ngay lập tức (chỉ ghi khi RAM đang `is_dirty = 1`). Mất điện đột ngột trong cửa sổ 100 s trước khi ghi ⇒ mất thay đổi chưa lưu; riêng lệnh Soft-Reboot (`0x08` hoặc Reboot từ Menu) sẽ tự flush trước khi reset.
 
 ---
 

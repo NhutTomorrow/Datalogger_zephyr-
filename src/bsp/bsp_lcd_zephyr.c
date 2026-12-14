@@ -1060,16 +1060,16 @@ void bsp_lcd_show_save_confirm(void)
     lcd_fill(0, 28, lcddev.width, lcddev.height - 28, BLACK);
 
     lcd_show_string(30, 60, "Co thay doi cau hinh!", YELLOW, BLACK, 16, 0);
-    lcd_show_string(30, 85, "Luu vao Flash (Rolling Slot)?", WHITE, BLACK, 16, 0);
+    lcd_show_string(30, 85, "Luu vao Flash?", WHITE, BLACK, 16, 0);
 
     /* Nút chọn */
     lcd_fill(30, 130, lcddev.width - 30, 165, DARKBLUE);
     lcd_draw_rectangle(30, 130, lcddev.width - 30, 165, GREEN);
-    lcd_show_string(45, 140, "[ENTER] : DONG Y LUU", GREEN, DARKBLUE, 16, 0);
+    lcd_show_string(45, 140, "[ENTER] : DONG Y", GREEN, DARKBLUE, 16, 0);
 
     lcd_fill(30, 180, lcddev.width - 30, 215, DARKBLUE);
     lcd_draw_rectangle(30, 180, lcddev.width - 30, 215, RED);
-    lcd_show_string(45, 190, "[BACK]  : HUY BO THAY DOI", RED, DARKBLUE, 16, 0);
+    lcd_show_string(45, 190, "[BACK]  : HUY BO", RED, DARKBLUE, 16, 0);
 }
 
 void bsp_lcd_show_ai_proposal(uint8_t ch_id, const char *mode_str, const char *metric_str)

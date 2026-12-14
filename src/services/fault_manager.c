@@ -7,6 +7,16 @@
 #include "fault_manager.h"
 #include <string.h>
 
+#if defined(__ZEPHYR__)
+#include <zephyr/spinlock.h>
+static struct k_spinlock s_fault_mgr_lock;
+#define FAULT_LOCK_ENTER() k_spinlock_key_t _fkey = k_spin_lock(&s_fault_mgr_lock)
+#define FAULT_LOCK_EXIT()  k_spin_unlock(&s_fault_mgr_lock, _fkey)
+#else
+#define FAULT_LOCK_ENTER() do { } while (0)
+#define FAULT_LOCK_EXIT()  do { } while (0)
+#endif
+
 /* ========================================================================= */
 /* BẢNG MÃ LỖI ĐỊNH SẴN (GROUND TRUTH CHO GEMINI AI VÀ KỸ THUẬT VIÊN)        */
 /* ========================================================================= */
@@ -116,8 +126,10 @@ void fault_manager_init(fault_manager_t *mgr)
 {
     if (mgr == NULL)
         return;
+    FAULT_LOCK_ENTER();
     memset(mgr, 0, sizeof(fault_manager_t));
     mgr->highest_severity = FAULT_SEV_NONE;
+    FAULT_LOCK_EXIT();
 }
 
 bool fault_manager_set(fault_manager_t *mgr, uint16_t code)
@@ -125,11 +137,14 @@ bool fault_manager_set(fault_manager_t *mgr, uint16_t code)
     if (mgr == NULL || code == FAULT_NONE)
         return false;
 
+    FAULT_LOCK_ENTER();
+
     /* 1. Kiểm tra xem mã lỗi đã có trong danh sách active chưa */
     for (uint8_t i = 0; i < mgr->active_count; i++)
     {
         if (mgr->active_codes[i] == code)
         {
+            FAULT_LOCK_EXIT();
             return true; /* Đã tồn tại, không thêm lặp */
         }
     }
@@ -139,9 +154,11 @@ bool fault_manager_set(fault_manager_t *mgr, uint16_t code)
     {
         mgr->active_codes[mgr->active_count++] = code;
         fault_manager_recalc_severity(mgr);
+        FAULT_LOCK_EXIT();
         return true;
     }
 
+    FAULT_LOCK_EXIT();
     return false; /* Đã đầy bộ đệm quản lý */
 }
 
@@ -149,6 +166,8 @@ bool fault_manager_clear(fault_manager_t *mgr, uint16_t code)
 {
     if (mgr == NULL || code == FAULT_NONE)
         return false;
+
+    FAULT_LOCK_ENTER();
 
     for (uint8_t i = 0; i < mgr->active_count; i++)
     {
@@ -162,9 +181,12 @@ bool fault_manager_clear(fault_manager_t *mgr, uint16_t code)
             mgr->active_count--;
             mgr->active_codes[mgr->active_count] = 0;
             fault_manager_recalc_severity(mgr);
+            FAULT_LOCK_EXIT();
             return true;
         }
     }
+
+    FAULT_LOCK_EXIT();
     return false;
 }
 
@@ -180,19 +202,27 @@ bool fault_manager_is_active(const fault_manager_t *mgr, uint16_t code)
     if (mgr == NULL || code == FAULT_NONE)
         return false;
 
+    FAULT_LOCK_ENTER();
     for (uint8_t i = 0; i < mgr->active_count; i++)
     {
         if (mgr->active_codes[i] == code)
         {
+            FAULT_LOCK_EXIT();
             return true;
         }
     }
+    FAULT_LOCK_EXIT();
     return false;
 }
 
 uint8_t fault_manager_get_count(const fault_manager_t *mgr)
 {
-    return (mgr != NULL) ? mgr->active_count : 0;
+    if (mgr == NULL)
+        return 0;
+    FAULT_LOCK_ENTER();
+    uint8_t count = mgr->active_count;
+    FAULT_LOCK_EXIT();
+    return count;
 }
 
 uint8_t fault_manager_get_list(const fault_manager_t *mgr, uint16_t *out_codes, uint8_t max_count)
@@ -200,17 +230,24 @@ uint8_t fault_manager_get_list(const fault_manager_t *mgr, uint16_t *out_codes, 
     if (mgr == NULL || out_codes == NULL || max_count == 0)
         return 0;
 
+    FAULT_LOCK_ENTER();
     uint8_t copy_count = (mgr->active_count < max_count) ? mgr->active_count : max_count;
     for (uint8_t i = 0; i < copy_count; i++)
     {
         out_codes[i] = mgr->active_codes[i];
     }
+    FAULT_LOCK_EXIT();
     return copy_count;
 }
 
 fault_severity_t fault_manager_get_max_severity(const fault_manager_t *mgr)
 {
-    return (mgr != NULL) ? mgr->highest_severity : FAULT_SEV_NONE;
+    if (mgr == NULL)
+        return FAULT_SEV_NONE;
+    FAULT_LOCK_ENTER();
+    fault_severity_t sev = mgr->highest_severity;
+    FAULT_LOCK_EXIT();
+    return sev;
 }
 
 const fault_desc_t *fault_lookup_desc(uint16_t code)

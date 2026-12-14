@@ -24,11 +24,46 @@ LOG_MODULE_REGISTER(bsp_rs485, LOG_LEVEL_INF);
 static const struct device *s_rs485_uart = DEVICE_DT_GET(RS485_UART_NODE);
 static const struct gpio_dt_spec s_rs485_de = GPIO_DT_SPEC_GET(RS485_DE_NODE, gpios);
 
+/* Ngưỡng chống dội kích hoạt & giải trừ lỗi mất giao tiếp RS485 */
+#define RS485_ERROR_TRIP_COUNT    3U
+#define RS485_RECOVERY_OK_COUNT   2U
+
 /* Mảng lưu trạng thái ép lỗi giả lập (phục vụ AI Diagnostic) */
 static uint16_t s_injected_fault[CHANNEL_MAX_COUNT];
 
-/* Biến đếm lỗi liên tiếp để đánh giá sức khỏe đường truyền */
+/* Biến đếm lỗi liên tiếp, bộ đếm phục hồi liên tiếp và cờ lỗi timeout đã chốt */
 static uint8_t s_consecutive_errors[CHANNEL_MAX_COUNT];
+static uint8_t s_consecutive_ok[CHANNEL_MAX_COUNT];
+static bool    s_timeout_fault_active[CHANNEL_MAX_COUNT];
+
+static void rs485_record_failure(uint8_t idx)
+{
+    s_consecutive_ok[idx] = 0;
+    if (s_consecutive_errors[idx] < 255U) {
+        s_consecutive_errors[idx]++;
+    }
+    if (s_consecutive_errors[idx] >= RS485_ERROR_TRIP_COUNT) {
+        s_timeout_fault_active[idx] = true;
+    }
+}
+
+static void rs485_record_success(uint8_t channel_id)
+{
+    uint8_t idx = channel_id - 1;
+    s_consecutive_errors[idx] = 0;
+
+    if (s_timeout_fault_active[idx]) {
+        if (s_consecutive_ok[idx] < 255U) {
+            s_consecutive_ok[idx]++;
+        }
+        if (s_consecutive_ok[idx] >= RS485_RECOVERY_OK_COUNT) {
+            s_timeout_fault_active[idx] = false;
+            s_consecutive_ok[idx] = 0;
+            LOG_INF("RS485 CH_%02u phuc hoi giao tiep on dinh (%u frame lien tiep OK)",
+                    channel_id, RS485_RECOVERY_OK_COUNT);
+        }
+    }
+}
 
 /* ========================================================================= */
 /* TÍNH TOÁN CRC16 MODBUS RTU                                                */
@@ -62,6 +97,8 @@ bool bsp_rs485_init(void)
 {
     memset(s_injected_fault, 0, sizeof(s_injected_fault));
     memset(s_consecutive_errors, 0, sizeof(s_consecutive_errors));
+    memset(s_consecutive_ok, 0, sizeof(s_consecutive_ok));
+    memset(s_timeout_fault_active, 0, sizeof(s_timeout_fault_active));
 
     if (!device_is_ready(s_rs485_uart)) {
         LOG_ERR("Thiet bi USART3 cho RS485 chua san sang!");
@@ -88,6 +125,8 @@ int bsp_rs485_init_channel(uint8_t channel_id)
     if (channel_id <= CHANNEL_MAX_COUNT) {
         s_injected_fault[channel_id - 1] = FAULT_NONE;
         s_consecutive_errors[channel_id - 1] = 0;
+        s_consecutive_ok[channel_id - 1] = 0;
+        s_timeout_fault_active[channel_id - 1] = false;
     }
 
     return 0;
@@ -101,6 +140,8 @@ int bsp_rs485_deinit_channel(uint8_t channel_id)
 
     s_injected_fault[channel_id - 1] = FAULT_NONE;
     s_consecutive_errors[channel_id - 1] = 0;
+    s_consecutive_ok[channel_id - 1] = 0;
+    s_timeout_fault_active[channel_id - 1] = false;
     return 0;
 }
 
@@ -191,20 +232,24 @@ bool bsp_rs485_read(uint8_t channel_id, const ChannelConfig_t *cfg, float *out_v
 
     /* 8. Kiểm tra tính hợp lệ của phản hồi */
     if (rx_idx < expected_len) {
-        s_consecutive_errors[channel_id - 1]++;
+        rs485_record_failure(channel_id - 1);
+        if (s_consecutive_errors[channel_id - 1] <= RS485_ERROR_TRIP_COUNT) {
+            LOG_WRN("RS485 CH_%02u timeout (200ms, rx=%u/%u) -> err_cnt=%u/%u",
+                    channel_id, rx_idx, expected_len, s_consecutive_errors[channel_id - 1], RS485_ERROR_TRIP_COUNT);
+        }
         return false;
     }
 
     /* Kiểm tra Exception Response (Func | 0x80) */
     if (rx_buf[1] == (function_code | 0x80)) {
         LOG_WRN("RS485 Modbus Exception code: 0x%02X", rx_buf[2]);
-        s_consecutive_errors[channel_id - 1]++;
+        rs485_record_failure(channel_id - 1);
         return false;
     }
 
     /* Kiểm tra Slave ID, Function Code và Byte Count */
     if (rx_buf[0] != slave_id || rx_buf[1] != function_code || rx_buf[2] != (reg_count * 2)) {
-        s_consecutive_errors[channel_id - 1]++;
+        rs485_record_failure(channel_id - 1);
         return false;
     }
 
@@ -213,7 +258,7 @@ bool bsp_rs485_read(uint8_t channel_id, const ChannelConfig_t *cfg, float *out_v
     uint16_t received_crc = rx_buf[expected_len - 2] | (rx_buf[expected_len - 1] << 8);
     if (expected_crc != received_crc) {
         LOG_WRN("RS485 CRC Mismatch! Expected 0x%04X, got 0x%04X", expected_crc, received_crc);
-        s_consecutive_errors[channel_id - 1]++;
+        rs485_record_failure(channel_id - 1);
         return false;
     }
 
@@ -275,7 +320,7 @@ bool bsp_rs485_read(uint8_t channel_id, const ChannelConfig_t *cfg, float *out_v
         }
     }
 
-    s_consecutive_errors[channel_id - 1] = 0;
+    rs485_record_success(channel_id);
     return true;
 }
 
@@ -285,11 +330,12 @@ bool bsp_rs485_health_check(uint8_t channel_id, uint16_t *out_fault_code)
         return false;
     }
 
-    uint16_t fault = s_injected_fault[channel_id - 1];
+    uint8_t idx = channel_id - 1;
+    uint16_t fault = s_injected_fault[idx];
 
-    /* Nếu mất kết nối RS485 liên tiếp nhiều lần */
-    if (fault == FAULT_NONE && s_consecutive_errors[channel_id - 1] >= 3) {
-        fault = FAULT_SENSOR_TIMEOUT; /* Sử dụng mã lỗi timeout cảm biến */
+    /* Nếu mất kết nối RS485 liên tiếp >= 3 lần và chưa đủ số frame phục hồi liên tiếp */
+    if (fault == FAULT_NONE && s_timeout_fault_active[idx]) {
+        fault = FAULT_SENSOR_TIMEOUT;
     }
 
     if (out_fault_code != NULL) {
