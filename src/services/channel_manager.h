@@ -53,7 +53,9 @@ typedef struct {
     channel_state_t             state;          /**< Trạng thái vòng đời hiện tại */
     float                       last_value;     /**< Giá trị đo mới nhất */
     bool                        is_valid;       /**< Dữ liệu hợp lệ hay rác */
-    uint16_t                    fault_code;     /**< Mã lỗi chẩn đoán */
+    uint16_t                    fault_code;          /**< Mã lỗi chẩn đoán tổng hợp (ưu tiên hw_fault_code -> alarm_fault_code) */
+    uint16_t                    hw_fault_code;       /**< Mã lỗi phần cứng / giao tiếp từ driver (0x1001..0x1003) */
+    uint16_t                    alarm_fault_code;    /**< Mã lỗi vượt ngưỡng cảnh báo sau debounce/hysteresis (0x1004) */
     const channel_driver_ops_t *driver_ops;     /**< Driver phần cứng điều khiển */
     struct k_work_delayable     sample_work;    /**< Worker định thời của Zephyr */
     struct channel_manager     *parent_mgr;     /**< Con trỏ trỏ về Manager cha */
@@ -69,17 +71,20 @@ typedef struct {
 typedef struct channel_manager {
     channel_runtime_t       channels[CHANNEL_MAX_COUNT]; /**< Quản lý 18 kênh vật lý */
     config_table_header_t   header;                      /**< Header phiên bản & CRC */
-    struct k_mutex          config_lock;                 /**< Mutex chống xung đột luồng */
+    struct k_mutex          config_lock;                 /**< Mutex chống xung đột luồng cấu hình */
+    struct k_mutex          fault_lock;                  /**< Mutex đồng bộ trạng thái lỗi kênh và đối soát fault_manager */
     uint32_t                current_slot_offset;         /**< Offset của Slot ghi tiếp theo (Rolling Slot) */
     bool                    flash_valid;                 /**< Trạng thái phân vùng Flash */
     bool                    nvs_valid;                   /**< Tương thích API (true nếu Flash sẵn sàng) */
     bool                    is_dirty;                    /**< Đánh dấu RAM khác Flash */
-    struct k_work_delayable deferred_save_work;          /**< Timer 10s hoãn ghi Flash */
+    struct k_work_delayable deferred_save_work;          /**< Timer 100s hoãn ghi Flash */
     fault_manager_t        *fault_mgr;                   /**< Fault Manager toàn trạm */
     char                    system_pin[8];               /**< Mã PIN bảo vệ (mặc định "1234") */
     cloud_config_t          cloud_cfg;                   /**< Cấu hình Cloud & Uplink đồng bộ sang ESP32 */
     uint16_t                alarm_debounce_s;            /**< Thời gian chống dội cảnh báo toàn trạm (giây) */
     uint16_t                screensaver_timeout_s;       /**< Thời gian tắt đèn nền LCD (giây, 0 = Always ON) */
+    bool                    logging_enabled;             /**< Trạng thái bật/tắt ghi log toàn trạm */
+    uint16_t                logging_interval_ms;         /**< Chu kỳ ghi log / cập nhật Dashboard (ms) */
     bool                    save_lock;                   /**< Khóa không cho deferred_save_work ghi Flash khi đang ở trong Menu */
 } channel_manager_t;
 
@@ -175,9 +180,15 @@ int channel_manager_get_screensaver_timeout(channel_manager_t *mgr, uint16_t *ou
 int channel_manager_set_screensaver_timeout(channel_manager_t *mgr, uint16_t in_timeout_s);
 
 /**
- * @brief Khóa hoặc mở khóa cơ chế tự động ghi hoãn Flash (Deferred Save 10s).
+ * @brief Đọc và cài đặt cấu hình chế độ ghi log (bật/tắt & chu kỳ ms).
+ */
+int channel_manager_get_logging_config(channel_manager_t *mgr, bool *out_enabled, uint16_t *out_interval_ms);
+int channel_manager_set_logging_config(channel_manager_t *mgr, bool enabled, uint16_t interval_ms);
+
+/**
+ * @brief Khóa hoặc mở khóa cơ chế tự động ghi hoãn Flash (Deferred Save 100s).
  * @param mgr Con trỏ channel_manager_t
- * @param lock true: Khóa không cho ghi Flash (dùng khi đang mở Menu); false: Cho phép ghi bình thường
+ * @param lock true: Khóa không cho ghi Flash (dùng khi đang mở Menu); false: Cho phép ghi và hẹn lại 100s nếu RAM đang dirty
  */
 void channel_manager_set_save_lock(channel_manager_t *mgr, bool lock);
 

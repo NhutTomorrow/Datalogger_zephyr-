@@ -1,0 +1,430 @@
+% =====================================================================
+% MỤC 6.1 - KẾT QUẢ KIỂM THỬ VÀ ĐÁNH GIÁ KHỐI DATALOGGER (STM32)
+% Yêu cầu preamble: \usepackage{graphicx, booktabs, float, array, multirow}
+% Biên dịch tiếng Việt: XeLaTeX + fontspec hoặc pdfLaTeX + \usepackage[utf8]{vietnam}
+% Tìm "TODO" để điền các số liệu/ảnh còn thiếu.
+% =====================================================================
+
+% Khung giữ chỗ ảnh: xóa \imgplaceholder và bỏ comment \includegraphics khi đã có ảnh
+\providecommand{\imgplaceholder}[2]{%
+  \fbox{\parbox[c][#1][c]{0.9\linewidth}{\centering\small\textit{[CHÈN ẢNH: #2]}}}}
+
+\section{Kết quả kiểm thử và đánh giá khối DataLogger (STM32)}
+\label{sec:test_stm32}
+
+Mục này trình bày kết quả kiểm thử khối DataLogger hiện thực trên bo BKIT-Arm4 (STM32F407ZGT6, Zephyr RTOS) đã mô tả ở Mục~5.2. Việc kiểm thử được tổ chức thành bốn bài thử nghiệm: (1)~kiểm thử đơn vị tầng dịch vụ và giao thức UART; (2)~đo độ dao động (jitter) chu kỳ lấy mẫu dưới tải HMI và UART; (3)~kiểm chứng độ bền lưu trữ Flash theo cơ chế Rolling Slot; (4)~đo sai số ADC và kiểm thử chịu lỗi bus RS-485. Toàn bộ số liệu dưới đây được trích trực tiếp từ log SEGGER RTT và công cụ kiểm thử tự động trên máy tính.
+
+% ---------------------------------------------------------------------
+\subsection{Môi trường đo kiểm và kịch bản thử nghiệm}
+\label{subsec:test_env}
+
+\subsubsection*{ Cấu hình phần cứng và phần mềm}
+
+\begin{table}[H]
+\centering
+\caption{Cấu hình môi trường đo kiểm khối STM32}
+\label{tab:test_env}
+\begin{tabular}{>{\raggedright\arraybackslash}p{4.2cm} >{\raggedright\arraybackslash}p{10cm}}
+\toprule
+\textbf{Thành phần} & \textbf{Cấu hình} \\
+\midrule
+Vi điều khiển & STM32F407ZGT6 (Cortex-M4F, 168~MHz), bo BKIT-Arm4 \\
+Hệ điều hành & Zephyr RTOS, \texttt{SYS\_CLOCK\_TICKS\_PER\_SEC = 10000} (1 tick = 100~$\mu$s) \\
+Nguồn cấp & 12~V DC \\
+Kênh đo analog & CH1 -- LM35 (PC2, ADC1\_IN12); CH5 -- biến trở VR1 qua đệm LM358 (PC1, ADC1\_IN11) \\
+Kênh RS-485 & CH15 -- USART3 (PC10/PC11), DE/RE tại PA15, 9600~bps 8N1, cảm biến Modbus RTU (Slave~1, FC~0x03, thanh ghi 0x0000) \\
+Kênh ngõ ra & CH12 -- MOSFET NCE6020AK (PE5) \\
+Giao tiếp Gateway & USART6 (PC6/PC7), 115200~bps 8N1; trong kiểm thử thay ESP32 bằng bộ chuyển đổi USB--UART nối với máy tính \\
+Lưu trữ cấu hình & Flash nội Sector~11 (0x0E0000, 128~KB), slot 1024~B \\
+\midrule
+Thu thập log & SEGGER RTT qua ST-Link + OpenOCD (\texttt{scripts/view\_rtt.sh}) \\
+Công cụ kiểm thử & \texttt{tests/run\_unit\_tests.sh} (GCC, C99, máy tính); \texttt{scripts/stm32\_test\_suite.py} (pyserial) \\
+Thiết bị đối chứng & Đồng hồ vạn năng số (VOM); bộ chuyển đổi USB--RS485 + \texttt{scan\_rs485.py} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\imgplaceholder{6cm}{Ảnh chụp bàn thí nghiệm: bo BKIT-Arm4, ST-Link, USB--UART, cảm biến RS-485, VOM}
+% \includegraphics[width=0.85\linewidth]{figures/stm32_test_bench.jpg}
+\caption{Bố trí thực tế môi trường đo kiểm khối DataLogger}
+\label{fig:test_bench}
+\end{figure}
+
+\subsubsection*{b) Phương pháp đo thời gian}
+
+Để đo jitter ở độ phân giải micro-giây, hàm lấy mẫu \texttt{channel\_sample\_work\_handler()} được bổ sung mã đo (bật bằng cờ \texttt{CONFIG\_APP\_TEST\_INSTRUMENTATION}). Tại mỗi lần thực thi, firmware đọc bộ đếm chu kỳ phần cứng bằng \texttt{k\_cycle\_get\_32()} (độ phân giải $\approx 5{,}95$~ns) để tính khoảng cách $\Delta t$ giữa hai lần lấy mẫu liên tiếp và thời gian thực thi driver (\texttt{exec}). Thay vì in từng mẫu (vốn làm tràn bộ đệm RTT 1024~B ở chế độ \textit{no-block-skip} và gây nhầm lẫn giữa mất log với mất mẫu), firmware gom thống kê trong RAM và in một dòng tổng hợp sau mỗi cửa sổ $N$ mẫu gồm: \texttt{avg}, \texttt{min}, \texttt{max}, độ dao động đỉnh--đỉnh $p2p = \max - \min$, và tổng số mẫu tích lũy \texttt{tot} (dùng để phát hiện mất mẫu).
+
+\subsubsection*{c) Kịch bản thử nghiệm}
+
+\begin{table}[H]
+\centering
+\caption{Danh sách kịch bản kiểm thử khối STM32}
+\label{tab:test_scenarios}
+\begin{tabular}{>{\raggedright\arraybackslash}p{2.2cm} >{\raggedright\arraybackslash}p{8.3cm} >{\raggedright\arraybackslash}p{3.5cm}}
+\toprule
+\textbf{Bài thử} & \textbf{Nội dung} & \textbf{Kết quả trình bày tại} \\
+\midrule
+Test 1 & Kiểm thử đơn vị C99 tầng \texttt{src/services/}; kiểm thử mã lệnh UART trên bo thật & Mục~\ref{subsec:test_protocol} \\
+Test 2 & Đo jitter CH1 ở 50~ms và 100~ms, hai pha: rảnh và tải kép (bấm phím lật Menu LCD + UART 0x1A ở 40~Hz) & Mục~\ref{subsec:test_rt} \\
+Test 3 & Ghi cấu hình sang slot mới, ngắt nguồn, khôi phục; Rollback khi hủy chỉnh sửa trong Menu & Mục~\ref{subsec:test_protocol} \\
+Test 4 & Sai số ADC đối chiếu VOM ($N = 20$ mẫu/mốc); độ ổn định Modbus CH15 và rút dây A/B & Mục~\ref{subsec:test_measure}, \ref{subsec:test_rt} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ---------------------------------------------------------------------
+\subsection{Kết quả đo lường, hiệu chuẩn và cảnh báo hai lớp}
+\label{subsec:test_measure}
+
+\subsubsection*{a) Sai số ADC 12-bit và hiệu chuẩn tuyến tính}
+
+Kênh CH5 được cấu hình đo điện áp thô ($a = 1$, $b = 0$). Tại mỗi mốc, biến trở VR1 được chỉnh và điện áp được đo bằng VOM tại ngõ ra bộ đệm LM358 (chân PC1); công cụ kiểm thử đọc 20 mẫu qua lệnh \texttt{0x02 READ\_CHANNEL} và tính giá trị trung bình, độ lệch chuẩn $\sigma$ và sai số. Kết quả ở Bảng~\ref{tab:adc_raw}.
+
+\begin{table}[H]
+\centering
+\caption{Kết quả đo ADC kênh CH5 trước hiệu chuẩn ($N = 20$ mẫu/mốc)}
+\label{tab:adc_raw}
+\begin{tabular}{rrrrrr}
+\toprule
+\textbf{VOM (mV)} & \textbf{STM32 TB (mV)} & \textbf{$\sigma$ (mV)} & \textbf{Sai số (mV)} & \textbf{Sai số (\%)} & \textbf{Tỉ số STM32/VOM} \\
+\midrule
+296  & 309,45  & 36,17  & 13,45  & 4,54 & 1,045 \\
+606  & 641,60  & 34,57  & 35,60  & 5,87 & 1,059 \\
+907  & 967,15  & 26,18  & 60,15  & 6,63 & 1,066 \\
+1203 & 1299,25 & 68,83  & 96,25  & 8,00 & 1,080 \\
+1500 & 1595,90 & 8,40   & 95,90  & 6,39 & 1,064 \\
+1801 & 1969,20 & 120,69 & 168,20 & 9,34 & 1,093 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Từ Bảng~\ref{tab:adc_raw} rút ra hai nhận xét:
+
+\begin{itemize}
+  \item \textbf{Sai số hệ thống dạng hệ số khuếch đại (gain error):} giá trị đọc luôn cao hơn VOM và sai số tuyệt đối tăng gần tỉ lệ với điện áp (tỉ số STM32/VOM nằm trong khoảng 1,045--1,093). Đây là đặc trưng của sai lệch điện áp tham chiếu: driver quy đổi với $V_{\text{REF}}$ cố định 3300~mV, trong khi tỉ số đo được tương ứng với điện áp tham chiếu hiệu dụng khoảng 3,10~V. Nguồn cấp của bộ đệm LM358 (đo được 4,22~V giữa chân 8 và chân 4) không ảnh hưởng đến sai số này, vì mạch đệm có hệ số khuếch đại bằng 1 và ADC chỉ so sánh điện áp tại chân PC1 với $V_{\text{REF+}}$ (nối nguồn VDDA của vi điều khiển). Giả thuyết cần được xác nhận bằng cách đo trực tiếp chân VDDA/3V3 của vi điều khiển (TODO: ghi giá trị đo).
+  \item \textbf{Nhiễu ngẫu nhiên lớn:} $\sigma$ dao động 8--121~mV, tương đương 10--150~LSB (1~LSB $\approx 0{,}806$~mV). Nguyên nhân chính là driver chỉ lấy một mẫu đơn mỗi lần đọc (không lấy trung bình), kết hợp nhiễu nguồn trên mạch nguyên mẫu. Loại sai số này không khắc phục được bằng hiệu chuẩn tuyến tính.
+\end{itemize}
+
+Áp dụng hồi quy bình phương tối thiểu $V_{\text{VOM}} = a \cdot V_{\text{STM32}} + b$ trên toàn bộ sáu mốc đo, thu được $a = 0{,}91331$ và $b = 19{,}74$~mV. Kết quả sau hiệu chuẩn ở Bảng~\ref{tab:adc_cal}.
+
+\begin{table}[H]
+\centering
+\caption{Sai số kênh CH5 sau hiệu chuẩn tuyến tính ($a = 0{,}91331$; $b = 19{,}74$~mV)}
+\label{tab:adc_cal}
+\begin{tabular}{rrrr}
+\toprule
+\textbf{VOM (mV)} & \textbf{Sau hiệu chuẩn (mV)} & \textbf{Sai số (mV)} & \textbf{Sai số (\%)} \\
+\midrule
+296  & 302,36  & 6,36  & 2,15 \\
+606  & 605,72  & 0,28  & 0,05 \\
+907  & 903,05  & 3,95  & 0,44 \\
+1203 & 1206,36 & 3,36  & 0,28 \\
+1500 & 1477,29 & 22,71 & 1,51 \\
+1801 & 1818,23 & 17,23 & 0,96 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Sau hiệu chuẩn, sai số tương đối giảm từ 4,5--9,3\% xuống còn $\leq 2{,}15$\% trên toàn dải và $\leq 1{,}51$\% với các mốc từ 600~mV trở lên. Sai số tương đối lớn nhất rơi vào mốc nhỏ nhất (296~mV) do cùng một sai số tuyệt đối chiếm tỉ trọng lớn hơn ở điện áp thấp; phần sai số còn lại chủ yếu do nhiễu ngẫu nhiên ($\sigma$ lớn), không khử được bằng hiệu chuẩn tuyến tính. Cần lưu ý rằng hệ số được xác định và đánh giá trên cùng tập điểm (đánh giá trong mẫu), do đó để khẳng định độ chính xác cần bổ sung các mốc kiểm chứng độc lập (TODO).
+
+Đối với kênh CH1 (LM35, $a = 100$, $b = 0$), log RTT ghi nhận điện áp thô 0,313--0,340~V, tương ứng nhiệt độ 31,3--34,0~$^\circ$C, dao động ngắn hạn $\pm 0{,}1$--$0{,}2$~$^\circ$C giữa các cửa sổ thống kê. (TODO: bổ sung bảng đối chứng với nhiệt kế chuẩn nếu có.)
+
+\subsubsection*{b) Độ ổn định đọc thanh ghi Modbus RTU (CH15)}
+
+Kênh CH15 được cấu hình đọc 1 thanh ghi kiểu INT16, hệ số tỉ lệ 0,1, chu kỳ 500~ms. Kết quả trong 20 lần đọc liên tiếp:
+
+\begin{table}[H]
+\centering
+\caption{Kết quả đọc cảm biến Modbus RTU qua CH15}
+\label{tab:modbus_stability}
+\begin{tabular}{lr}
+\toprule
+\textbf{Chỉ tiêu} & \textbf{Kết quả} \\
+\midrule
+Số lần đọc thành công & 20/20 (100\%) \\
+Giá trị trung bình & 72,66 \\
+Giá trị nhỏ nhất / lớn nhất & 72,60 / 72,70 \\
+Giá trị đọc bằng \texttt{scan\_rs485.py} trên PC & TODO \\
+Thời gian một giao dịch Modbus (\texttt{exec}) & 19,6~ms \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Biên độ dao động 0,1 đúng bằng độ phân giải của thanh ghi (hệ số 0,1), cho thấy không có lỗi giải mã hay sai lệch thứ tự byte. Thời gian giao dịch 19,6~ms phù hợp với tính toán lý thuyết ở 9600~bps: 8~byte yêu cầu và 7~byte phản hồi ($15 \times 1{,}04 \approx 15{,}6$~ms), cộng thời gian chờ chuyển hướng DE/RE 2,5~ms và thời gian phản hồi của cảm biến.
+
+\subsubsection*{c) Kiểm chứng bộ lọc cảnh báo Hysteresis + Debounce}
+
+Bộ lọc cảnh báo kiểm tra điều kiện vượt ngưỡng tại mỗi lần lấy mẫu, nên thời điểm kích hoạt lý thuyết nằm trong khoảng $[T_D,\; T_D + T]$, với $T_D = 3$~s là thời gian chống dội và $T$ là chu kỳ lấy mẫu. Hai sự kiện vượt ngưỡng ghi nhận trong log được tổng hợp ở Bảng~\ref{tab:alarm_debounce}.
+
+\begin{table}[H]
+\centering
+\caption{Thời gian kích hoạt mã lỗi 0x1004 đo từ log RTT}
+\label{tab:alarm_debounce}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Kênh} & \textbf{Giá trị} & \textbf{Ngưỡng cao} & \textbf{$T$ (ms)} & \textbf{Khoảng lý thuyết (s)} & \textbf{Đo được (s)} \\
+\midrule
+CH1 (sau khi sửa $a = 999$) & 326,67 & 50,0 & 500 & 3,0 -- 3,5 & 3,500 \\
+CH15 (Modbus) & 75,00 & 60,0 & $\approx 520$ & 3,0 -- 3,52 & 3,638$^{*}$ \\
+\bottomrule
+\end{tabular}
+
+\vspace{2pt}
+{\footnotesize $^{*}$Tính từ thời điểm nhận lệnh cấu hình; mẫu đầu tiên được lấy sau một chu kỳ nên khoảng thực tế dịch thêm $\approx T$.}
+\end{table}
+
+Cả hai trường hợp đều nằm trong khoảng lý thuyết, xác nhận lớp chống dội thời gian hoạt động đúng. TODO: bổ sung hai kịch bản còn lại để hoàn thiện kiểm chứng: (i)~tín hiệu vượt ngưỡng ngắn hơn 3~s không gây báo động; (ii)~cảnh báo chỉ giải trừ khi giá trị lùi về dưới \texttt{alarm\_high} $-$ \texttt{hyst} (log RTT in dòng ``giai tru canh bao sau Hysteresis'').
+
+\begin{figure}[H]
+\centering
+\imgplaceholder{4cm}{Log RTT: dòng ``CH\_01 vuot nguong $\geq$ 3s $\rightarrow$ Kich hoat ma loi 0x1004'' và màn hình cảnh báo trên LCD}
+% \includegraphics[width=0.9\linewidth]{figures/rtt_alarm_0x1004.png}
+\caption{Kích hoạt cảnh báo 0x1004 sau thời gian chống dội}
+\label{fig:alarm_0x1004}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\subsection{Kết quả kiểm thử giao thức UART, cấu hình động và Flash Rolling Slot}
+\label{subsec:test_protocol}
+
+\subsubsection*{a) Kiểm thử đơn vị tầng dịch vụ (C99, chạy trên máy tính)}
+
+Nhờ tầng \texttt{src/services/} không phụ thuộc phần cứng (Mục~5.2.4), các mô-đun \texttt{com\_protocol}, \texttt{channel\_hw\_caps} và \texttt{fault\_manager} được biên dịch trực tiếp bằng GCC (\texttt{-std=c99 -Wall -Wextra -Werror}) và kiểm thử trên máy tính mà không cần bo mạch. Kết quả: 10/10 kịch bản đạt (Bảng~\ref{tab:unit_test}).
+
+\begin{table}[H]
+\centering
+\caption{Kết quả kiểm thử đơn vị tầng dịch vụ}
+\label{tab:unit_test}
+\begin{tabular}{>{\raggedright\arraybackslash}p{2.3cm} >{\raggedright\arraybackslash}p{10cm} c}
+\toprule
+\textbf{Mã} & \textbf{Kịch bản} & \textbf{Kết quả} \\
+\midrule
+TC-PROTO-01 & Khung PING chuẩn \texttt{AA 55 01 00 00 00 01 D8 0D} (đóng gói và giải mã) & Đạt \\
+TC-PROTO-02 & Nhiễu rác và lặp byte SOF 0xAA trước khung hợp lệ & Đạt \\
+TC-PROTO-03 & Sai CRC16: hủy im lặng và nhận đúng khung kế tiếp & Đạt \\
+TC-PROTO-04 & LEN $>$ 128: bộ đóng gói từ chối, bộ giải mã reset trạng thái & Đạt \\
+TC-PROTO-05 & Sai byte kết thúc EOF ($\neq$ 0x0D) & Đạt \\
+TC-PROTO-06 & Đóng gói/giải mã \texttt{ChannelConfig\_t} 32~B khớp vector chuẩn & Đạt \\
+TC-CAPS-01 & Ma trận chế độ hợp lệ của CH1, CH8, CH12, CH15 & Đạt \\
+TC-CAPS-02 & Chặn xung đột chân PA5 hai chiều giữa CH7 và CH8 & Đạt \\
+TC-CAPS-03 & Khóa CH18 (USART6 nối ESP32) và ID ngoài dải (0, 19) & Đạt \\
+TC-FAULT-01 & Chống trùng mã lỗi và cập nhật mức nghiêm trọng & Đạt \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection*{b) Kiểm thử mã lệnh UART trên bo thật}
+
+\begin{table}[H]
+\centering
+\caption{Kết quả kiểm thử mã lệnh UART trên STM32}
+\label{tab:uart_cmd}
+\begin{tabular}{>{\raggedright\arraybackslash}p{4cm} >{\raggedright\arraybackslash}p{3cm} >{\raggedright\arraybackslash}p{3.4cm} r c}
+\toprule
+\textbf{Kịch bản} & \textbf{Kỳ vọng} & \textbf{Thực tế} & \textbf{Phản hồi (ms)} & \textbf{KQ} \\
+\midrule
+0x01 PING (20 lần) & 0x81 PONG & 20/20 & 15,16 & Đạt \\
+Khung sai CRC16 & Không phản hồi & 0~byte & -- & Đạt \\
+0x02 READ CH1 & 0x82 (10~B) & 0x82, 10~B$^{*}$ & 16,30 & Đạt \\
+0x10 payload thiếu & NACK 0x05 & NACK 0x05 & 15,18 & Đạt \\
+0x10 bật CH8 khi CH7 đang chạy (PA5) & NACK 0x10 & NACK 0x10 & 15,42 & Đạt \\
+0x10 bật CH18 & NACK 0x11 & NACK 0x11 & 15,44 & Đạt \\
+0x18 SET\_OUTPUT CH12 & ACK 0x80 & ACK (bật/tắt) & 27,59 & Đạt \\
+0x1A DYNAMIC\_TELEMETRY & 0x9A (7+6N~B) & 0x9A, 13~B & 16,74 & Đạt \\
+\bottomrule
+\end{tabular}
+
+\vspace{2pt}
+{\footnotesize $^{*}$CH1 chưa được kích hoạt tại thời điểm thử (trạng thái 0), bài thử chỉ kiểm tra định dạng khung phản hồi.}
+\end{table}
+
+Tất cả kịch bản đều đạt, trong đó cơ chế chặn lỗi phần cứng trả đúng mã NACK 0x10 (xung đột PA5) và 0x11 (CH18), đồng thời khung sai CRC bị hủy im lặng theo thiết kế. Thời gian phản hồi khoảng 15--17~ms chủ yếu do chu kỳ vòng lặp chính (\texttt{k\_msleep(10)}) và độ trễ của bộ chuyển đổi USB--UART phía máy tính, trong khi thời gian truyền khung ở 115200~bps chỉ khoảng 1--2~ms.
+
+Trong pha gây tải của Test~2 (40 lệnh 0x1A mỗi giây trong 15~s, đồng thời bấm phím lật Menu), kết quả phía UART như Bảng~\ref{tab:uart_load}.
+
+\begin{table}[H]
+\centering
+\caption{Độ tin cậy UART dưới tải kép}
+\label{tab:uart_load}
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Chu kỳ CH1} & \textbf{Gói gửi} & \textbf{Phản hồi đúng CRC} & \textbf{Trễ TB (ms)} & \textbf{Trễ max (ms)} \\
+\midrule
+50~ms  & 596 & 596 (0\% lỗi) & 16,70 & 33,93 \\
+100~ms & 595 & 595 (0\% lỗi) & 16,92 & 34,64 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection*{c) Độ bền lưu trữ Flash Rolling Slot và cơ chế Rollback}
+
+Bảng~\ref{tab:flash_events} tổng hợp chuỗi sự kiện ghi nhận từ log RTT.
+
+\begin{table}[H]
+\centering
+\caption{Chuỗi sự kiện kiểm chứng Flash Sector~11}
+\label{tab:flash_events}
+\begin{tabular}{>{\raggedright\arraybackslash}p{4.2cm} >{\raggedright\arraybackslash}p{6.2cm} >{\raggedright\arraybackslash}p{3.6cm}}
+\toprule
+\textbf{Sự kiện} & \textbf{Log RTT} & \textbf{Nhận xét} \\
+\midrule
+Khởi động lại sau ngắt nguồn & Khôi phục Slot~4 (0x01000), Magic 0x55AA2001, Version~8, CRC 0x5959A4EA; CH1 chu kỳ 250~ms & Nạp đúng cấu hình ghi trước khi ngắt nguồn \\
+Gửi lệnh 0x10 (đổi chu kỳ CH1) & Version~9, hẹn giờ ghi sau 100~s & RAM thay đổi, chưa ghi Flash \\
+Gửi lệnh 0x17 (ghi ngay) & Lưu Slot~5 (0x01400), Version~9, CRC 0xFBEFB97F & Slot kế tiếp, offset tăng đúng 0x400 (1024~B) \\
+Ghi hoãn tự động & Cấu hình lúc 00:15.729, ghi Slot~8 (0x02000) lúc 01:55.840 & Trễ 100,11~s, đúng thiết kế \\
+Sửa tạm trong Menu ($a = 999$) rồi hủy & Version~10 $\rightarrow$ Rollback về Slot~5, Version~9, CRC 0xFBEFB97F & Khôi phục nguyên trạng cấu hình \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Kết quả xác nhận ba tính chất của cơ chế lưu trữ: (i)~ghi nối tiếp vào slot mới mà không xóa sector; (ii)~sau khi mất nguồn, hệ thống quét Sector~11, xác thực Magic và CRC32 và nạp đúng bản ghi có phiên bản cao nhất; (iii)~khi hủy chỉnh sửa, RAM được khôi phục từ bản ghi hợp lệ gần nhất. Trong quá trình thử ghi nhận thêm: cơ chế tự hủy sau 60~s không thao tác chỉ thực hiện Rollback khi người dùng đã xác nhận (ENTER) ít nhất một thay đổi; nếu chỉ đang nhập dở, RAM chưa bị sửa nên không cần khôi phục.
+
+\begin{figure}[H]
+\centering
+\imgplaceholder{5cm}{Log RTT: khởi động lại khôi phục Slot 4 $\rightarrow$ lưu Slot 5 $\rightarrow$ Rollback về Slot 5}
+% \includegraphics[width=0.95\linewidth]{figures/rtt_flash_rolling_slot.png}
+\caption{Log kiểm chứng Flash Rolling Slot và Rollback}
+\label{fig:flash_log}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\subsection{Đánh giá tính thời gian thực (Zephyr RTOS) và giao diện cục bộ}
+\label{subsec:test_rt}
+
+\subsubsection*{a) Jitter chu kỳ lấy mẫu dưới tải HMI và UART}
+
+\begin{table}[H]
+\centering
+\caption{Jitter chu kỳ lấy mẫu CH1 (LM35) trong hai pha đo}
+\label{tab:jitter}
+\begin{tabular}{llrrrrr}
+\toprule
+\textbf{$T$} & \textbf{Pha} & \textbf{Số mẫu} & \textbf{avg ($\mu$s)} & \textbf{min--max ($\mu$s)} & \textbf{$p2p$ ($\mu$s)} & \textbf{exec ($\mu$s)} \\
+\midrule
+\multirow{2}{*}{50~ms}  & Rảnh     & 300 & 50\,100  & 50\,098--50\,102   & 0--4  & 16 \\
+                        & Tải kép  & 300 & 50\,100  & 50\,098--50\,102   & 4     & 16--19 \\
+\midrule
+\multirow{2}{*}{100~ms} & Rảnh     & 150 & 100\,100 & 100\,082--100\,118 & 2--36 & 16--19 \\
+                        & Tải kép  & 150 & 100\,100 & 100\,096--100\,104 & 4--8  & 16 \\
+\midrule
+1000~ms (CH12, nền) & Liên tục & 90 & 1\,000\,100 & 1\,000\,098--1\,000\,102 & 1--4 & 2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Tổng cộng 900 mẫu của CH1 được ghi nhận đầy đủ (\texttt{tot} tăng đều 50 mẫu mỗi cửa sổ), không có mẫu nào bị mất. Độ dao động đỉnh--đỉnh lớn nhất là 36~$\mu$s, tức 0,036\% chu kỳ, và không tăng khi chuyển từ pha rảnh sang pha tải kép. Các đặc điểm số liệu được giải thích như sau:
+
+\begin{itemize}
+  \item \textbf{Chu kỳ trung bình bằng $T + 100$~$\mu$s:} do hàm lấy mẫu lập lịch lại sau khi đọc xong (16~$\mu$s), Zephyr làm tròn lên một tick (100~$\mu$s) để bảo đảm thời gian trễ không nhỏ hơn giá trị yêu cầu. Đây là độ lệch xác định, không phải nhiễu.
+  \item \textbf{Cặp giá trị 100\,082 / 100\,118~$\mu$s:} đối xứng quanh 100\,100~$\mu$s, cho thấy một lần lấy mẫu bị trễ 18~$\mu$s (do ngắt) nhưng lần kế tiếp vẫn được đánh thức đúng ranh giới tick, nên sai lệch không tích lũy.
+  \item \textbf{Cách ly HMI và UART:} vòng lặp FSM, vẽ LCD qua FSMC và xử lý UART chạy trên luồng \texttt{main} (ưu tiên 0, có thể bị chiếm quyền), còn việc lấy mẫu chạy trên System Workqueue (ưu tiên hợp tác $-1$). Khi đến hạn lấy mẫu, nhân Zephyr chiếm quyền luồng \texttt{main} ngay cả khi đang vẽ màn hình; ảnh hưởng duy nhất quan sát được là \texttt{exec} tăng 3~$\mu$s do tranh chấp bus.
+\end{itemize}
+
+\begin{figure}[H]
+\centering
+\imgplaceholder{5cm}{Log RTT các dòng [JITTER] CH\_01 ở 50 ms và 100 ms trong hai pha đo}
+% \includegraphics[width=0.95\linewidth]{figures/rtt_jitter.png}
+\caption{Log thống kê jitter chu kỳ lấy mẫu}
+\label{fig:jitter_log}
+\end{figure}
+
+\subsubsection*{b) Ảnh hưởng của driver chặn (blocking) khi bus RS-485 lỗi}
+
+Trong Test~4, khi rút dây A/B của CH15, log ghi nhận ba lần timeout cách nhau $\approx 708$~ms (500~ms chu kỳ + 208~ms chờ phản hồi) và phát mã lỗi 0x1003 ở lần thứ ba, sau 1,42~s kể từ lần timeout đầu tiên. Tuy nhiên, số liệu jitter của CH1 (chạy đồng thời) thay đổi rõ rệt (Bảng~\ref{tab:hol_blocking}).
+
+\begin{table}[H]
+\centering
+\caption{Ảnh hưởng của lỗi RS-485 đến kênh lấy mẫu khác trên cùng Workqueue}
+\label{tab:hol_blocking}
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Trạng thái CH15} & \textbf{exec CH15 (ms)} & \textbf{Chu kỳ CH15 (ms)} & \textbf{$p2p$ CH1 ($\mu$s)} & \textbf{max CH1 ($\mu$s)} \\
+\midrule
+Bình thường  & 19,6  & 519,8 & 0--2              & 1\,000\,101 \\
+Đứt dây A/B  & 208,9 & 708,6 & 52\,876--125\,863 & 1\,125\,910 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Nguyên nhân là driver RS-485 chờ phản hồi bằng vòng lặp \texttt{k\_busy\_wait} (tối đa 200~ms) ngay trên System Workqueue. Do các tác vụ trên cùng một workqueue được thực thi tuần tự, mỗi lần CH15 timeout sẽ chặn việc lấy mẫu của CH1 tới 125,9~ms. Kết quả này cho thấy kiến trúc hiện tại cách ly tốt HMI và UART khỏi vòng lặp đo, nhưng chưa cách ly các kênh đo với nhau khi driver có thời gian thực thi dài. Ngoài ra, do lập lịch tương đối (lập lịch lại sau khi đọc xong), chu kỳ thực của CH15 bằng $T + \texttt{exec}$ (519,8~ms thay vì 500~ms).
+
+\begin{figure}[H]
+\centering
+\imgplaceholder{5cm}{Log RTT: err\_cnt=1/3, 2/3, 3/3 $\rightarrow$ 0x1003 và dòng [JITTER] CH\_01 có max tăng vọt}
+% \includegraphics[width=0.95\linewidth]{figures/rtt_rs485_fault.png}
+\caption{Log phát hiện đứt dây RS-485 và ảnh hưởng tới jitter CH1}
+\label{fig:rs485_fault_log}
+\end{figure}
+
+\subsubsection*{c) Kiểm thử chức năng giao diện cục bộ}
+
+\begin{table}[H]
+\centering
+\caption{Kết quả kiểm thử chức năng HMI}
+\label{tab:hmi_test}
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.4cm} >{\raggedright\arraybackslash}p{4.8cm} >{\raggedright\arraybackslash}p{4.6cm} c}
+\toprule
+\textbf{Chức năng} & \textbf{Kịch bản} & \textbf{Kết quả quan sát} & \textbf{KQ} \\
+\midrule
+Xác thực mã PIN & Nhập sai 3 lần liên tiếp $\rightarrow$ khóa 30~s, đếm ngược trên LCD & Lần 1--2 báo \texttt{SAI PIN! (1/3..2/3)}; lần 3 khóa phím 30~s, LCD đếm ngược \texttt{KHOA! CHO 30s} về 0 rồi mở lại & Đạt \\
+\midrule
+Hộp thoại \texttt{AI\_PROPOSAL} & Gửi lệnh \texttt{0x13}, nhấn \texttt{ENTER} duyệt trên phím & Áp dụng cấu hình, ghi Flash, trả khung \texttt{0x93} (\texttt{accepted=1}, \texttt{status=0x00}) & Đạt \\
+ & Gửi lệnh \texttt{0x13}, nhấn \texttt{BACK} từ chối & Giữ nguyên cấu hình cũ, trả khung \texttt{0x93} (\texttt{accepted=0}, \texttt{status=0x15}) & Đạt \\
+ & Gửi lệnh \texttt{0x13}, không thao tác trong 60~s & Tự thoát về Home sau 60~s, trả khung \texttt{0x93} (\texttt{accepted=0}, \texttt{status=0x16}) & Đạt \\
+\midrule
+Snooze cảnh báo & Giả lập lỗi \texttt{CRITICAL} (\texttt{0x1001}), nhấn \texttt{ENTER}/\texttt{BACK} (ACK) & Thoát popup về Dashboard (vào được Menu); sau đúng 60~s lỗi chưa xóa thì popup bật lại & Đạt \\
+\midrule
+Rollback Menu & Sửa tạm trong Menu rồi chọn \texttt{BACK} (Hủy) tại hộp thoại lưu & Khôi phục RAM từ Flash Slot~5, Version~9, CRC \texttt{0xFBEFB97F} & Đạt \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\begin{minipage}{0.48\linewidth}
+  \centering
+  \imgplaceholder{4.5cm}{Màn hình khóa PIN 30 s}
+  % \includegraphics[width=\linewidth]{figures/lcd_pin_lockout.jpg}
+  \\[2pt]{\small (a) Khóa PIN sau 3 lần sai}
+\end{minipage}\hfill
+\begin{minipage}{0.48\linewidth}
+  \centering
+  \imgplaceholder{4.5cm}{Hộp thoại AI CONFIG PROPOSAL}
+  % \includegraphics[width=\linewidth]{figures/lcd_ai_proposal.jpg}
+  \\[2pt]{\small (b) Hộp thoại đề xuất cấu hình từ AI}
+\end{minipage}
+\\[6pt]
+\begin{minipage}{0.48\linewidth}
+  \centering
+  \imgplaceholder{4.5cm}{Popup cảnh báo / danh sách lỗi}
+  % \includegraphics[width=\linewidth]{figures/lcd_alarm_popup.jpg}
+  \\[2pt]{\small (c) Popup cảnh báo}
+\end{minipage}\hfill
+\begin{minipage}{0.48\linewidth}
+  \centering
+  \imgplaceholder{4.5cm}{Hộp thoại XAC NHAN LUU CAU HINH}
+  % \includegraphics[width=\linewidth]{figures/lcd_save_confirm.jpg}
+  \\[2pt]{\small (d) Hộp thoại lưu/hủy cấu hình}
+\end{minipage}
+\caption{Giao diện cục bộ trên màn hình TFT LCD}
+\label{fig:hmi_screens}
+\end{figure}
+
+% ---------------------------------------------------------------------
+\subsection{Thảo luận khối STM32}
+\label{subsec:test_discussion}
+
+Bên cạnh các chức năng đạt yêu cầu, quá trình kiểm thử chỉ ra một số giới hạn kỹ thuật cần nêu khách quan:
+
+\begin{enumerate}
+  \item \textbf{Độ chính xác ADC phụ thuộc mạch nguyên mẫu.} Sai số hệ số khuếch đại 4,5--9,3\% phù hợp với giả thuyết điện áp tham chiếu thực tế thấp hơn giá trị 3,3~V cố định trong driver. Hiệu chuẩn tuyến tính đưa sai số về $\leq 2{,}15$\%, nhưng hệ số này chỉ đúng cho một bo và một điều kiện nguồn cụ thể. Giải pháp bền vững là bù theo kênh tham chiếu nội \texttt{VREFINT} của STM32F407 để tự động hiệu chỉnh khi điện áp nguồn thay đổi.
+  \item \textbf{Nhiễu đo lớn và chưa có mạch AFE chuẩn công nghiệp.} Độ lệch chuẩn tới 121~mV do driver đọc một mẫu đơn, không lọc số, và bo không có mạch lọc/cách ly đầu vào analog. Hướng cải thiện: lấy trung bình nhiều mẫu (oversampling) hoặc lọc trung bình động trong firmware, và bổ sung mạch AFE (lọc RC, bảo vệ quá áp, cách ly) trong phiên bản phần cứng tiếp theo.
+  \item \textbf{Giới hạn dải đo của CH5.} Bộ đệm LM358 được cấp nguồn khoảng 4,22~V (đo giữa chân 8 và chân 4) và không phải loại rail-to-rail, nên cả dải điện áp vào lẫn điện áp ra bị giới hạn ở khoảng $V_{CC} - 1{,}5 \approx 2{,}7$~V. Các mốc đo 0,3--1,8~V đều nằm trong vùng tuyến tính, nhưng phần dải ADC từ khoảng 2,7~V đến 3,3~V không khai thác được qua kênh này. Mặt tích cực là ngõ ra không thể vượt VDDA, nên đầu vào ADC được bảo vệ khỏi quá áp. TODO: ghi điện áp ngõ ra lớn nhất đo được khi vặn VR1 tối đa.
+  \item \textbf{Driver RS-485 chặn workqueue.} Như Bảng~\ref{tab:hol_blocking}, lỗi bus RS-485 làm jitter của kênh khác tăng từ vài micro-giây lên 125,9~ms. Hướng khắc phục: chuyển giao dịch Modbus sang một luồng hoặc workqueue riêng có ưu tiên thấp hơn, dùng UART ngắt/DMA kết hợp semaphore thay cho vòng chờ bận, và lập lịch theo mốc tuyệt đối để loại bỏ trôi chu kỳ $T + \texttt{exec}$.
+  \item \textbf{Cấu hình ngưỡng mặc định.} Với ngưỡng cao mặc định 60, cảm biến CH15 (giá trị $\approx 72$--75) phát mã 0x1004 ngay khi khởi động. Ngoài ra, quy ước \texttt{alarm\_low = 0} đồng nghĩa với tắt ngưỡng dưới, nên không thể cảnh báo tại đúng mốc 0 (ví dụ nhiệt độ kho lạnh). Nên tách cờ bật/tắt ngưỡng thành trường riêng.
+  \item \textbf{Ghi Flash dư thừa.} Hai bản ghi Version~38 và 39 có cùng CRC 0x9E412510 vì lệnh cấu hình lặp lại nội dung cũ (CRC chỉ tính trên nội dung, không gồm số phiên bản), nhưng hệ thống vẫn ghi thêm một slot. Có thể so sánh CRC trước khi ghi để giảm số lần ghi và kéo dài tuổi thọ sector.
+\end{enumerate}
+
+Tóm lại, khối DataLogger đạt các mục tiêu thiết kế chính: giao thức UART tin cậy (0\% lỗi trên 1191 gói dưới tải), chặn đúng các cấu hình gây xung đột phần cứng, lưu trữ cấu hình bền vững qua mất nguồn, và lấy mẫu thời gian thực với jitter $\leq 36$~$\mu$s khi HMI và UART hoạt động đồng thời. Các giới hạn về độ chính xác analog và driver RS-485 chặn workqueue là định hướng cải tiến cụ thể cho phiên bản tiếp theo.

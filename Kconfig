@@ -11,4 +11,8 @@ config APP_ENABLE_STM32_HAL_FSMC
 	select USE_STM32_HAL_GPIO
 	select USE_STM32_HAL_RCC
 
+config APP_TEST_INSTRUMENTATION
+	bool "Enable microsecond sampling jitter & raw ADC RTT test logs (Section 6.1)"
+	default y
+
 source "Kconfig.zephyr"

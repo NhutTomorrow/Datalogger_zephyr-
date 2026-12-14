@@ -133,14 +133,16 @@ static void on_uart_packet_received(const comm_packet_t *packet, void *user_ctx)
 
         const comm_payload_logging_t *log_cmd = (const comm_payload_logging_t *)packet->payload;
         app->logging_enabled = (log_cmd->enable != 0);
-        if (log_cmd->sample_interval_ms > 0)
+        if (log_cmd->sample_interval_ms >= 50)
         {
             app->logging_interval_ms = log_cmd->sample_interval_ms;
         }
-        if (app->state != FSM_STATE_ERROR)
+        if (app->channel_mgr != NULL)
         {
-            app->state = app->logging_enabled ? FSM_STATE_LOGGING : FSM_STATE_IDLE;
+            channel_manager_set_logging_config(app->channel_mgr, app->logging_enabled, app->logging_interval_ms);
+            channel_manager_get_logging_config(app->channel_mgr, &app->logging_enabled, &app->logging_interval_ms);
         }
+        app->ui_dirty = true;
         comm_payload_ack_t ack = {.acked_cmd = packet->cmd, .status = COMM_ERR_OK};
         app_send_uart_response(app, COMM_CMD_ACK, packet->seq, &ack, sizeof(ack));
         break;
@@ -188,12 +190,17 @@ static void on_uart_packet_received(const comm_packet_t *packet, void *user_ctx)
     }
     case COMM_CMD_RESET_MCU:
     {
-        /* 1. Gửi phản hồi ACK về cho ESP32 biết lệnh đã nhận thành công trước */
+        /* 1. Lưu gọn cấu hình dirty trên RAM xuống Flash trước khi Soft-Reboot để không mất cấu hình */
+        if (app->channel_mgr != NULL)
+        {
+            channel_manager_flush_nvs(app->channel_mgr);
+        }
+        /* 2. Gửi phản hồi ACK về cho ESP32 biết lệnh đã nhận thành công trước */
         comm_payload_ack_t ack = {.acked_cmd = packet->cmd, .status = COMM_ERR_OK};
         app_send_uart_response(app, COMM_CMD_ACK, packet->seq, &ack, sizeof(ack));
-        /* 2. Delay nhỏ (50ms) để chân TX kịp đẩy hết các byte UART ACK sang ESP32 */
+        /* 3. Delay nhỏ (50ms) để chân TX kịp đẩy hết các byte UART ACK sang ESP32 */
         k_msleep(50);
-        /* 3. Kích hoạt Reset toàn bộ chip STM32 */
+        /* 4. Kích hoạt Reset toàn bộ chip STM32 */
         sys_reboot(SYS_REBOOT_COLD);
         break;
     }
@@ -332,7 +339,7 @@ static void on_uart_packet_received(const comm_packet_t *packet, void *user_ctx)
 
     case COMM_CMD_GET_CONFIG_VERSION:
     {
-        config_table_header_t hdr;
+        config_table_header_t hdr = {0};
         channel_manager_get_config_table(app->channel_mgr, &hdr, NULL, 0);
 
         comm_payload_config_version_t resp;
@@ -501,6 +508,35 @@ static void on_uart_packet_received(const comm_packet_t *packet, void *user_ctx)
         }
         break;
     }
+    case COMM_CMD_SET_CLOUD_CONFIG:
+    {
+        if (packet->len < sizeof(comm_payload_cloud_config_t))
+        {
+            comm_payload_nack_t nack = {.failed_cmd = packet->cmd, .error_code = COMM_ERR_INVALID_PARAM};
+            app_send_uart_response(app, COMM_CMD_NACK, packet->seq, &nack, sizeof(nack));
+            break;
+        }
+
+        comm_payload_cloud_config_t cloud_cmd;
+        memcpy(&cloud_cmd, packet->payload, sizeof(cloud_cmd));
+
+        int ret = -EINVAL;
+        if (app->channel_mgr != NULL)
+        {
+            ret = channel_manager_set_cloud_config(app->channel_mgr, &cloud_cmd.config);
+            if (ret == 0 && (app->state < FSM_STATE_MAIN_MENU || app->state > FSM_STATE_SAVE_CONFIRM))
+            {
+                channel_manager_get_cloud_config(app->channel_mgr, &app->staging_cloud_cfg);
+            }
+        }
+
+        comm_payload_cloud_config_resp_t resp;
+        memset(&resp, 0, sizeof(resp));
+        resp.status = (ret == 0) ? COMM_ERR_OK : COMM_ERR_INVALID_PARAM;
+        strncpy(resp.message, (ret == 0) ? "CLOUD CFG RAM OK" : "CLOUD CFG FAIL", sizeof(resp.message) - 1);
+        app_send_uart_response(app, COMM_CMD_RESP_CLOUD_CONFIG, packet->seq, &resp, sizeof(resp));
+        break;
+    }
     case COMM_CMD_RESP_CLOUD_CONFIG:
     case COMM_CMD_ACK:
     case COMM_CMD_NACK:
@@ -550,7 +586,7 @@ static const char *s_ch_list_items[] = {
     "Kenh 5 (VR1 - PC1)",
     "Kenh 6 (Header P11-3)",
     "Kenh 7 (Header P11-1)",
-    "Kenh 8 (RS485 Modbus)"
+    "Kenh 8 (Opto X0 - PA5)"
 };
 #define CH_LIST_COUNT ((uint8_t)(sizeof(s_ch_list_items) / sizeof(s_ch_list_items[0])))
 
@@ -934,6 +970,9 @@ static void on_keypad_nav_handler(keypad_key_t key, button_event_t evt, void *us
         else if (key == KEYPAD_KEY_3)
         {
             app->logging_enabled = !app->logging_enabled;
+            if (app->channel_mgr != NULL) {
+                channel_manager_set_logging_config(app->channel_mgr, app->logging_enabled, app->logging_interval_ms);
+            }
             app->ui_dirty = true;
         }
         /* Phím ENTER: Vào màn hình đăng nhập PIN */
@@ -1320,7 +1359,11 @@ static void on_keypad_nav_handler(keypad_key_t key, button_event_t evt, void *us
                     app->ui_dirty = true;
                 }
                 else if (app->submenu_selected_idx == 2) {
-                    /* Reboot MCU */
+                    /* Reboot MCU: flush cấu hình dirty trên RAM trước khi reset */
+                    if (app->channel_mgr != NULL) {
+                        channel_manager_set_save_lock(app->channel_mgr, false);
+                        channel_manager_flush_nvs(app->channel_mgr);
+                    }
                     k_msleep(50);
                     sys_reboot(SYS_REBOOT_COLD);
                 }
@@ -1386,7 +1429,9 @@ static void on_keypad_nav_handler(keypad_key_t key, button_event_t evt, void *us
                 if (strlen(app->input_buffer) >= 4 && strlen(app->input_buffer) <= 6)
                 {
                     if (app->channel_mgr != NULL) {
-                        channel_manager_set_pin(app->channel_mgr, app->input_buffer);
+                        if (channel_manager_set_pin(app->channel_mgr, app->input_buffer) == 0) {
+                            app->config_dirty = true;
+                        }
                     }
                     keypad_multitap_set_mode(&app->keypad, KEYPAD_MODE_NAV);
                     app->state = FSM_STATE_SUBMENU_LIST;
@@ -1432,20 +1477,30 @@ static void on_keypad_nav_handler(keypad_key_t key, button_event_t evt, void *us
     {
         if (key == KEYPAD_KEY_ENTER)
         {
-            /* Ghi Flash qua Rolling Slot của Channel Manager */
+            /* Chốt toàn bộ thay đổi vào RAM, mở khóa save_lock để bộ đếm hoãn ghi Flash 100s tự kích hoạt */
+            bool cloud_changed = false;
             if (app->channel_mgr != NULL) {
+                cloud_config_t prev_cloud;
+                memset(&prev_cloud, 0, sizeof(prev_cloud));
+                channel_manager_get_cloud_config(app->channel_mgr, &prev_cloud);
+
                 channel_manager_set_cloud_config(app->channel_mgr, &app->staging_cloud_cfg);
+                channel_manager_get_cloud_config(app->channel_mgr, &app->staging_cloud_cfg);
+                cloud_changed = (memcmp(&prev_cloud, &app->staging_cloud_cfg, sizeof(cloud_config_t)) != 0);
+
                 channel_manager_set_alarm_debounce(app->channel_mgr, app->alarm_debounce_s);
                 channel_manager_set_screensaver_timeout(app->channel_mgr, app->screensaver_timeout_s);
+                channel_manager_set_logging_config(app->channel_mgr, app->logging_enabled, app->logging_interval_ms);
                 channel_manager_set_save_lock(app->channel_mgr, false);
-                channel_manager_flush_nvs(app->channel_mgr);
             }
 
-            /* Đồng bộ cấu hình Cloud sang ESP32 Gateway qua UART */
-            comm_payload_cloud_config_t cloud_packet;
-            memset(&cloud_packet, 0, sizeof(cloud_packet));
-            cloud_packet.config = app->staging_cloud_cfg;
-            app_send_uart_response(app, COMM_CMD_SET_CLOUD_CONFIG, 0, &cloud_packet, sizeof(cloud_packet));
+            /* Đồng bộ cấu hình Cloud sang ESP32 Gateway qua UART nếu có thay đổi */
+            if (cloud_changed) {
+                comm_payload_cloud_config_t cloud_packet;
+                memset(&cloud_packet, 0, sizeof(cloud_packet));
+                cloud_packet.config = app->staging_cloud_cfg;
+                app_send_uart_response(app, COMM_CMD_SET_CLOUD_CONFIG, 0, &cloud_packet, sizeof(cloud_packet));
+            }
 
             app->config_dirty = false;
             app->state = FSM_STATE_HOME_DASHBOARD;
@@ -1460,6 +1515,7 @@ static void on_keypad_nav_handler(keypad_key_t key, button_event_t evt, void *us
                 channel_manager_get_cloud_config(app->channel_mgr, &app->staging_cloud_cfg);
                 channel_manager_get_alarm_debounce(app->channel_mgr, &app->alarm_debounce_s);
                 channel_manager_get_screensaver_timeout(app->channel_mgr, &app->screensaver_timeout_s);
+                channel_manager_get_logging_config(app->channel_mgr, &app->logging_enabled, &app->logging_interval_ms);
             }
             app->config_dirty = false;
             app->state = FSM_STATE_HOME_DASHBOARD;
@@ -1509,10 +1565,8 @@ static void on_keypad_nav_handler(keypad_key_t key, button_event_t evt, void *us
         {
             int ret = 0;
             if (app->channel_mgr != NULL) {
+                /* Ghi vào RAM và kích hoạt bộ đếm hoãn ghi Flash 100s (không cưỡng bức flush ngay) */
                 ret = channel_manager_configure(app->channel_mgr, &app->ai_proposal_cfg, NULL, NULL);
-                if (ret == 0) {
-                    channel_manager_flush_nvs(app->channel_mgr);
-                }
             }
             comm_payload_proposal_resp_t resp = {
                 .channel_id = app->ai_proposal_cfg.channel_id,
@@ -1584,11 +1638,12 @@ void app_init(app_context_t *app, const app_dependencies_t *deps)
     app->ui_dirty = true;
     app->last_user_activity_tick = 0;
 
-    /* Nạp cấu hình Cloud, Alarm Debounce, Screensaver từ Channel Manager */
+    /* Nạp cấu hình Cloud, Alarm Debounce, Screensaver, Logging từ Channel Manager */
     if (app->channel_mgr != NULL) {
         channel_manager_get_cloud_config(app->channel_mgr, &app->staging_cloud_cfg);
         channel_manager_get_alarm_debounce(app->channel_mgr, &app->alarm_debounce_s);
         channel_manager_get_screensaver_timeout(app->channel_mgr, &app->screensaver_timeout_s);
+        channel_manager_get_logging_config(app->channel_mgr, &app->logging_enabled, &app->logging_interval_ms);
     } else {
         memset(&app->staging_cloud_cfg, 0, sizeof(app->staging_cloud_cfg));
         app->staging_cloud_cfg.protocol = CLOUD_PROTO_MQTT;
@@ -1666,6 +1721,7 @@ void app_run_step(app_context_t *app, uint32_t current_tick_ms)
                     channel_manager_get_cloud_config(app->channel_mgr, &app->staging_cloud_cfg);
                     channel_manager_get_alarm_debounce(app->channel_mgr, &app->alarm_debounce_s);
                     channel_manager_get_screensaver_timeout(app->channel_mgr, &app->screensaver_timeout_s);
+                    channel_manager_get_logging_config(app->channel_mgr, &app->logging_enabled, &app->logging_interval_ms);
                 }
                 if (app->channel_mgr != NULL) {
                     channel_manager_set_save_lock(app->channel_mgr, false);
@@ -1809,6 +1865,13 @@ void app_run_step(app_context_t *app, uint32_t current_tick_ms)
 
     case FSM_STATE_DIAGNOSTICS_LIVE:
     {
+        if (current_tick_ms - app->last_ui_update_tick >= app->logging_interval_ms) {
+            app->last_ui_update_tick = current_tick_ms;
+            if (app->channel_mgr != NULL) {
+                channel_manager_check_health(app->channel_mgr);
+            }
+            app->ui_dirty = true;
+        }
         if (current_tick_ms >= app->diagnostic_timeout_tick) {
             fault_severity_t sev = fault_manager_get_max_severity(app->fault_mgr);
             app->state = (sev >= FAULT_SEV_CRITICAL) ? FSM_STATE_ALARM_POPUP : FSM_STATE_HOME_DASHBOARD;
